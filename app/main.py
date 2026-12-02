@@ -41,7 +41,7 @@ for d in (UPLOADS, AUDIO, STATIC):
 
 store = ProgressStore(DB_PATH)
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 PROCESS_BATCH_PAGES = 10
 
 app = FastAPI(title="EN-VI Audiobook", version=APP_VERSION)
@@ -69,8 +69,19 @@ class PrepareRequest(BaseModel):
 
 
 def _safe_title(name: str) -> str:
-    base = Path(name).stem
-    base = re.sub(r"[_\-]+", " ", base).strip()
+    base = Path(name).name
+    # Strip common stacked suffixes like ".docx.pdf"
+    while True:
+        lower = base.lower()
+        stripped = False
+        for suffix in (".pdf", ".docx", ".doc", ".txt", ".md", ".text"):
+            if lower.endswith(suffix):
+                base = base[: -len(suffix)]
+                stripped = True
+                break
+        if not stripped:
+            break
+    base = re.sub(r"[_\-]+", " ", base).strip(" .")
     return base or "Untitled"
 
 
@@ -687,7 +698,31 @@ def post_progress(book_id: str, body: ProgressUpdate) -> dict:
 
 @app.get("/")
 def index() -> FileResponse:
-    return FileResponse(STATIC / "index.html")
+    return FileResponse(
+        STATIC / "index.html",
+        headers={
+            "Cache-Control": "no-store, max-age=0",
+            "Pragma": "no-cache",
+        },
+    )
+
+
+@app.get("/static/app.js")
+def static_app_js() -> FileResponse:
+    return FileResponse(
+        STATIC / "app.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"},
+    )
+
+
+@app.get("/static/styles.css")
+def static_styles_css() -> FileResponse:
+    return FileResponse(
+        STATIC / "styles.css",
+        media_type="text/css",
+        headers={"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"},
+    )
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")

@@ -580,15 +580,21 @@
     state.openingBook = true;
     // Stop any leftover full-book prepare so Play is responsive again
     abortPrepare(true);
+    showHome();
     setStatus(els.uploadStatus, "Opening book…");
     try {
-      const book = await loadBookData(bookId);
+      let book = await api(`/api/books/${bookId}`);
       if ((book.status || "ready") === "processing") {
-        throw new Error("Still extracting text — wait a moment, then try Play again.");
+        setStatus(els.uploadStatus, `Extracting “${book.title}”…`);
+        book = await waitForBookReady(bookId, book.title);
       }
       if (book.status === "error") {
         throw new Error(book.error || "This book failed during text extraction.");
       }
+      if ((book.chunk_count || 0) <= 0) {
+        throw new Error("No text was extracted from this book.");
+      }
+      book = await loadBookData(bookId);
       showPlayer();
       setStatus(els.playerStatus, `Preparing audio for “${book.title}”…`);
 
@@ -887,7 +893,7 @@
         method: "POST",
       });
       const status = result.status || result.book?.status || "processing";
-      if (status === "ready" && result.book) {
+      if (status === "ready" && result.book && (result.book.chunk_count || 0) > 0) {
         return result.book;
       }
       if (status === "error") {
@@ -900,6 +906,10 @@
         els.uploadStatus,
         `Extracting “${title || result.book?.title || "book"}”… ${done}/${total} pages (${secs}s)`
       );
+      // Keep library badges in sync while long PDFs extract.
+      if (secs === 1 || secs % 8 === 0) {
+        refreshLibrary().catch(() => {});
+      }
       await sleep(150);
     }
     throw new Error("Timed out while extracting text. Try again, or use a smaller file.");
@@ -925,6 +935,9 @@
 
       setStatus(els.uploadStatus, "Upload received — extracting text…");
       const readyBook = await waitForBookReady(bookId, data.book?.title || file.name);
+      if ((readyBook.chunk_count || 0) <= 0) {
+        throw new Error("Upload finished but no readable text was extracted.");
+      }
 
       if (readyBook.language === "vi" || readyBook.language === "en") {
         els.language.value = readyBook.language;
