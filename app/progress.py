@@ -36,6 +36,8 @@ class ProgressStore:
                         speed REAL NOT NULL DEFAULT 1.0,
                         chunk_count INTEGER NOT NULL DEFAULT 0,
                         page_count INTEGER NOT NULL DEFAULT 1,
+                        status TEXT NOT NULL DEFAULT 'ready',
+                        error TEXT,
                         created_at TEXT NOT NULL DEFAULT (datetime('now')),
                         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                     );
@@ -68,21 +70,75 @@ class ProgressStore:
                     );
                     """
                 )
-                # Migrate older DBs that predate page_count
+                # Migrate older DBs that predate newer columns
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(books)").fetchall()}
                 if "page_count" not in cols:
                     conn.execute(
                         "ALTER TABLE books ADD COLUMN page_count INTEGER NOT NULL DEFAULT 1"
                     )
+                if "status" not in cols:
+                    conn.execute(
+                        "ALTER TABLE books ADD COLUMN status TEXT NOT NULL DEFAULT 'ready'"
+                    )
+                if "error" not in cols:
+                    conn.execute("ALTER TABLE books ADD COLUMN error TEXT")
                 conn.commit()
             finally:
                 conn.close()
 
-    def create_book(
+    def create_pending_book(
         self,
         book_id: str,
         title: str,
         source_name: str,
+        language: str,
+        voice: str,
+        speed: float,
+    ) -> dict[str, Any]:
+        """Create a stub book row while extraction runs in the background."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO books
+                    (id, title, source_name, language, voice, speed, chunk_count, page_count,
+                     status, error, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 0, 1, 'processing', NULL, datetime('now'))
+                    """,
+                    (book_id, title, source_name, language, voice, speed),
+                )
+                conn.execute("DELETE FROM chunks WHERE book_id = ?", (book_id,))
+                conn.execute("DELETE FROM pages WHERE book_id = ?", (book_id,))
+                existing = conn.execute(
+                    "SELECT chunk_index FROM progress WHERE book_id = ?", (book_id,)
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        """
+                        INSERT INTO progress (book_id, chunk_index, offset_seconds, voice, speed)
+                        VALUES (?, 0, 0, ?, ?)
+                        """,
+                        (book_id, voice, speed),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE progress
+                        SET chunk_index = 0, offset_seconds = 0, voice = ?, speed = ?,
+                            updated_at = datetime('now')
+                        WHERE book_id = ?
+                        """,
+                        (voice, speed, book_id),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+        return self.get_book(book_id)  # type: ignore[return-value]
+
+    def finalize_book(
+        self,
+        book_id: str,
         language: str,
         voice: str,
         speed: float,
@@ -95,19 +151,18 @@ class ProgressStore:
             try:
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO books
-                    (id, title, source_name, language, voice, speed, chunk_count, page_count, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                    UPDATE books
+                    SET language = ?, voice = ?, speed = ?, chunk_count = ?, page_count = ?,
+                        status = 'ready', error = NULL, updated_at = datetime('now')
+                    WHERE id = ?
                     """,
                     (
-                        book_id,
-                        title,
-                        source_name,
                         language,
                         voice,
                         speed,
                         len(chunks),
                         max(1, int(page_count)),
+                        book_id,
                     ),
                 )
                 conn.execute("DELETE FROM chunks WHERE book_id = ?", (book_id,))
@@ -133,22 +188,65 @@ class ProgressStore:
                             for p in pages
                         ],
                     )
-                # Fresh upload starts at beginning unless prior progress kept
-                existing = conn.execute(
-                    "SELECT chunk_index FROM progress WHERE book_id = ?", (book_id,)
-                ).fetchone()
-                if existing is None:
-                    conn.execute(
-                        """
-                        INSERT INTO progress (book_id, chunk_index, offset_seconds, voice, speed)
-                        VALUES (?, 0, 0, ?, ?)
-                        """,
-                        (book_id, voice, speed),
-                    )
+                conn.execute(
+                    """
+                    UPDATE progress
+                    SET voice = ?, speed = ?, updated_at = datetime('now')
+                    WHERE book_id = ?
+                    """,
+                    (voice, speed, book_id),
+                )
                 conn.commit()
             finally:
                 conn.close()
         return self.get_book(book_id)  # type: ignore[return-value]
+
+    def mark_book_error(self, book_id: str, message: str) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE books
+                    SET status = 'error', error = ?, updated_at = datetime('now')
+                    WHERE id = ?
+                    """,
+                    (message[:500], book_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return self.get_book(book_id)
+
+    def create_book(
+        self,
+        book_id: str,
+        title: str,
+        source_name: str,
+        language: str,
+        voice: str,
+        speed: float,
+        chunks: list[dict[str, Any]],
+        page_count: int = 1,
+        pages: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        self.create_pending_book(
+            book_id=book_id,
+            title=title,
+            source_name=source_name,
+            language=language,
+            voice=voice,
+            speed=speed,
+        )
+        return self.finalize_book(
+            book_id=book_id,
+            language=language,
+            voice=voice,
+            speed=speed,
+            chunks=chunks,
+            page_count=page_count,
+            pages=pages,
+        )
 
     def list_books(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -174,6 +272,8 @@ class ProgressStore:
                 if not row:
                     return None
                 book = dict(row)
+                book["status"] = book.get("status") or "ready"
+                book["error"] = book.get("error")
                 prog = conn.execute(
                     "SELECT * FROM progress WHERE book_id = ?", (book_id,)
                 ).fetchone()

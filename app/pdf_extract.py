@@ -11,6 +11,8 @@ from .pdf_clean import clean_pdf_text
 
 # Soft page size for plain-text files without form feeds
 _TXT_PAGE_CHARS = 1800
+# Probe this many pages with layout mode before deciding the book is not bilingual.
+_BILINGUAL_PROBE_PAGES = 6
 
 
 def _count_page_images(page) -> int:
@@ -34,21 +36,20 @@ def _count_page_images(page) -> int:
         return 0
 
 
-def _extract_raw_texts(page) -> tuple[str, str]:
-    """Return (default_extract, layout_extract). Layout may be empty on failure."""
+def _extract_default(page) -> str:
     try:
-        raw = page.extract_text() or ""
+        return page.extract_text() or ""
     except Exception:
-        raw = ""
-    layout = ""
+        return ""
+
+
+def _extract_layout(page) -> str:
     try:
-        layout = page.extract_text(extraction_mode="layout") or ""
+        return page.extract_text(extraction_mode="layout") or ""
     except TypeError:
-        # Older pypdf without extraction_mode
-        layout = ""
+        return ""
     except Exception:
-        layout = ""
-    return raw, layout
+        return ""
 
 
 def extract_text_from_pdf(path: Path) -> tuple[list[dict], list[dict]]:
@@ -56,18 +57,40 @@ def extract_text_from_pdf(path: Path) -> tuple[list[dict], list[dict]]:
     Returns (pages, meta).
     pages entries may include bilingual speech columns:
       speech_en / speech_vi when the page is an EN|VI side-by-side table.
+
+    Layout extraction is expensive; only use it while probing / once bilingual
+    pages are confirmed. Non-bilingual books skip layout after the probe window.
     """
     reader = PdfReader(str(path))
     pages: list[dict] = []
     meta: list[dict] = []
+    # None = still probing, True = bilingual book, False = skip layout
+    bilingual_mode: bool | None = None
 
     for i, page in enumerate(reader.pages):
         page_no = i + 1
-        raw, layout = _extract_raw_texts(page)
-        text = clean_pdf_text(raw)
-        image_count = _count_page_images(page)
+        # Image counting walks XObjects; skip on large books for Render CPU limits.
+        image_count = 0 if bilingual_mode is True else _count_page_images(page)
+        use_layout = bilingual_mode is not False and (
+            bilingual_mode is True or i < _BILINGUAL_PROBE_PAGES
+        )
 
-        bilingual = extract_bilingual_columns(layout) if layout else None
+        raw = ""
+        layout = ""
+        if use_layout:
+            layout = _extract_layout(page)
+            bilingual = extract_bilingual_columns(layout) if layout else None
+            if bilingual:
+                bilingual_mode = True
+            elif bilingual_mode is None and i + 1 >= _BILINGUAL_PROBE_PAGES:
+                bilingual_mode = False
+            if not bilingual:
+                raw = _extract_default(page) or layout
+        else:
+            bilingual = None
+            raw = _extract_default(page)
+
+        text = clean_pdf_text(raw if raw else layout)
         entry: dict = {
             "page": page_no,
             "text": text,
@@ -76,22 +99,28 @@ def extract_text_from_pdf(path: Path) -> tuple[list[dict], list[dict]]:
         }
 
         if bilingual:
-            # Clean each language column as normal prose (not as a Pros/Cons table)
-            speech_en = clean_pdf_text(bilingual["en"], for_speech=True, bilingual_column=True)
-            speech_vi = clean_pdf_text(bilingual["vi"], for_speech=True, bilingual_column=True)
+            speech_en = clean_pdf_text(
+                bilingual["en"], for_speech=True, bilingual_column=True
+            )
+            speech_vi = clean_pdf_text(
+                bilingual["vi"], for_speech=True, bilingual_column=True
+            )
             entry["speech_en"] = speech_en
             entry["speech_vi"] = speech_vi
-            # Default speech_text is EN; chunk_pages overrides by book language
             entry["speech_text"] = speech_en or speech_vi
+            if not text:
+                entry["text"] = clean_pdf_text(
+                    f"{bilingual['en']}\n{bilingual['vi']}"
+                )
         else:
-            entry["speech_text"] = clean_pdf_text(raw, for_speech=True)
+            entry["speech_text"] = clean_pdf_text(raw or layout, for_speech=True)
 
         pages.append(entry)
-        preview = " ".join(text.split())[:120]
+        preview = " ".join((entry["text"] or "").split())[:120]
         meta.append(
             {
                 "page": page_no,
-                "chars": len(text),
+                "chars": len(entry["text"] or ""),
                 "preview": preview,
                 "image_count": image_count,
                 "bilingual": bool(bilingual),

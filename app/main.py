@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import shutil
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger("envi-audiobook")
 
 from .pdf_extract import extract_document, pages_full_text
 from .progress import ProgressStore
@@ -37,7 +40,7 @@ for d in (UPLOADS, AUDIO, STATIC):
 
 store = ProgressStore(DB_PATH)
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 app = FastAPI(title="EN-VI Audiobook", version=APP_VERSION)
 
@@ -190,8 +193,49 @@ def get_chunk(book_id: str, chunk_index: int) -> dict:
     return chunk
 
 
+def _process_uploaded_book(
+    book_id: str,
+    dest: Path,
+    language: str,
+    voice: str,
+    speed: float,
+) -> None:
+    """Extract/chunk offline so the HTTP upload can return before Render times out."""
+    try:
+        pages, _page_meta = extract_document(dest)
+        text = pages_full_text(pages)
+        if not text.strip():
+            raise ValueError("No extractable text found in this file")
+
+        lang = language if language in {"en", "vi"} else detect_language_hint(text)
+        chosen_voice = (voice or "").strip()
+        # Keep the selected voice only when it matches the book language;
+        # otherwise switch to that language's default (fixes Auto → Vietnamese).
+        prefix = "vi-" if lang == "vi" else "en-"
+        if not chosen_voice.lower().startswith(prefix):
+            chosen_voice = DEFAULT_VOICE[lang]
+        chunks, page_count = chunk_pages(pages, language=lang)
+        if not chunks:
+            raise ValueError("Could not split text into readable chunks")
+
+        store.finalize_book(
+            book_id=book_id,
+            language=lang,
+            voice=chosen_voice,
+            speed=_normalize_speed(speed),
+            chunks=[{"index": c.index, "text": c.text, "page": c.page} for c in chunks],
+            page_count=page_count,
+            pages=[{"page": p["page"], "text": p.get("text") or ""} for p in pages],
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Failed processing book %s", book_id)
+        store.mark_book_error(book_id, str(exc) or exc.__class__.__name__)
+        dest.unlink(missing_ok=True)
+
+
 @app.post("/api/books/upload")
 async def upload_book(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     language: str = Form("auto"),
     voice: str = Form(""),
@@ -203,56 +247,65 @@ async def upload_book(
     suffix = Path(file.filename).suffix.lower()
     if suffix not in {".pdf", ".txt", ".md", ".text", ".docx", ".doc"}:
         raise HTTPException(400, "Only PDF, Word (.docx), or TXT files are supported")
+    if suffix == ".doc":
+        raise HTTPException(
+            400,
+            "Legacy .doc is not supported. Open the file in Word and save as .docx, then upload.",
+        )
 
-    raw = await file.read()
-    if not raw:
+    hasher = hashlib.sha256()
+    tmp_name = f"tmp-{uuid.uuid4().hex}{suffix}"
+    tmp_path = UPLOADS / tmp_name
+    total = 0
+    try:
+        with tmp_path.open("wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 80 * 1024 * 1024:
+                    raise HTTPException(400, "File too large (max 80 MB)")
+                hasher.update(chunk)
+                out.write(chunk)
+    except HTTPException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise HTTPException(400, f"Failed to save upload: {exc}") from exc
+
+    if total <= 0:
+        tmp_path.unlink(missing_ok=True)
         raise HTTPException(400, "Empty file")
 
-    digest = hashlib.sha256(raw).hexdigest()[:16]
+    digest = hasher.hexdigest()[:16]
     book_id = f"{digest}-{uuid.uuid4().hex[:6]}"
     dest = UPLOADS / f"{book_id}{suffix}"
-    dest.write_bytes(raw)
+    tmp_path.replace(dest)
 
-    try:
-        pages, page_meta = extract_document(dest)
-    except ValueError as exc:
-        dest.unlink(missing_ok=True)
-        raise HTTPException(400, str(exc)) from exc
-
-    text = pages_full_text(pages)
-    if not text.strip():
-        dest.unlink(missing_ok=True)
-        raise HTTPException(400, "No extractable text found in this file")
-
-    lang = language if language in {"en", "vi"} else detect_language_hint(text)
-    chosen_voice = (voice or "").strip()
-    # Keep the selected voice only when it matches the book language;
-    # otherwise switch to that language's default (fixes Auto → Vietnamese).
-    prefix = "vi-" if lang == "vi" else "en-"
-    if not chosen_voice.lower().startswith(prefix):
-        chosen_voice = DEFAULT_VOICE[lang]
-    chunks, page_count = chunk_pages(pages, language=lang)
-    if not chunks:
-        raise HTTPException(400, "Could not split text into readable chunks")
-
-    store.create_book(
+    chosen_voice = (voice or "").strip() or DEFAULT_VOICE["en"]
+    norm_speed = _normalize_speed(speed)
+    book = store.create_pending_book(
         book_id=book_id,
         title=_safe_title(file.filename),
         source_name=file.filename,
-        language=lang,
+        language=language if language in {"en", "vi"} else "en",
         voice=chosen_voice,
-        speed=_normalize_speed(speed),
-        chunks=[{"index": c.index, "text": c.text, "page": c.page} for c in chunks],
-        page_count=page_count,
-        pages=[{"page": p["page"], "text": p.get("text") or ""} for p in pages],
+        speed=norm_speed,
     )
-
-    book = store.get_book(book_id)
+    background_tasks.add_task(
+        _process_uploaded_book,
+        book_id,
+        dest,
+        language,
+        voice,
+        norm_speed,
+    )
     return {
         "book": book,
-        "pages": page_meta,
-        "sample": chunks[0].text[:240],
-        "message": "Upload complete. Generate audio and press Continue or Play.",
+        "status": "processing",
+        "message": "Upload received. Extracting text in the background…",
     }
 
 

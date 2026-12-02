@@ -221,13 +221,29 @@
     for (const b of books) {
       const li = document.createElement("li");
       if (state.book?.id === b.id) li.classList.add("active");
+      const status = b.status || "ready";
+      if (status === "processing") li.classList.add("processing");
+      if (status === "error") li.classList.add("error");
 
       const info = document.createElement("div");
       info.className = "book-info";
-      const pageHint = b.page_count ? `${b.page_count} pages` : `${b.chunk_count} sections`;
+      const pageHint =
+        status === "processing"
+          ? "Extracting…"
+          : status === "error"
+            ? "Failed"
+            : b.page_count
+              ? `${b.page_count} pages`
+              : `${b.chunk_count} sections`;
+      const statusHint =
+        status === "error" && b.error
+          ? ` · ${escapeHtml(b.error)}`
+          : status === "processing"
+            ? " · please wait"
+            : "";
       info.innerHTML = `<strong>${escapeHtml(b.title)}</strong><div class="meta">${escapeHtml(
         (b.language || "").toUpperCase()
-      )} · ${pageHint}</div>`;
+      )} · ${pageHint}${statusHint}</div>`;
 
       const actions = document.createElement("div");
       actions.className = "lib-actions";
@@ -235,9 +251,11 @@
       const play = document.createElement("button");
       play.type = "button";
       play.className = "play-book";
-      play.textContent = "Play";
+      play.textContent = status === "processing" ? "Wait" : "Play";
+      play.disabled = status !== "ready";
       play.addEventListener("click", (e) => {
         e.stopPropagation();
+        if (status !== "ready") return;
         openBookForPlay(b.id).catch((err) =>
           setStatus(els.uploadStatus, err.message, true)
         );
@@ -565,6 +583,12 @@
     setStatus(els.uploadStatus, "Opening book…");
     try {
       const book = await loadBookData(bookId);
+      if ((book.status || "ready") === "processing") {
+        throw new Error("Still extracting text — wait a moment, then try Play again.");
+      }
+      if (book.status === "error") {
+        throw new Error(book.error || "This book failed during text extraction.");
+      }
       showPlayer();
       setStatus(els.playerStatus, `Preparing audio for “${book.title}”…`);
 
@@ -852,12 +876,39 @@
     await ensureAudio(index, { play: true, offset });
   }
 
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function waitForBookReady(bookId, title) {
+    const started = Date.now();
+    let delay = 1200;
+    while (Date.now() - started < 10 * 60 * 1000) {
+      const book = await api(`/api/books/${bookId}`);
+      const status = book.status || "ready";
+      if (status === "ready" && (book.chunk_count || 0) > 0) {
+        return book;
+      }
+      if (status === "error") {
+        throw new Error(book.error || "Text extraction failed");
+      }
+      const secs = Math.round((Date.now() - started) / 1000);
+      setStatus(
+        els.uploadStatus,
+        `Extracting text from “${title || book.title || "book"}”… ${secs}s`
+      );
+      await sleep(delay);
+      delay = Math.min(4000, Math.round(delay * 1.25));
+    }
+    throw new Error("Timed out while extracting text. Try again, or use a smaller file.");
+  }
+
   async function uploadFile(file) {
     if (!file || state.uploading) return;
     state.uploading = true;
     enablePlayer(false);
     showHome();
-    setStatus(els.uploadStatus, "Uploading and extracting text…");
+    setStatus(els.uploadStatus, "Uploading file…");
 
     const fd = new FormData();
     fd.append("file", file);
@@ -867,40 +918,53 @@
 
     try {
       const data = await api("/api/books/upload", { method: "POST", body: fd });
-      if (data.book?.language === "vi" || data.book?.language === "en") {
-        els.language.value = data.book.language;
-        fillVoices(data.book.language, { preferDefault: true });
-        if (data.book.voice) {
-          els.voice.value = data.book.voice;
+      const bookId = data.book?.id;
+      if (!bookId) throw new Error("Upload did not return a book id");
+
+      setStatus(els.uploadStatus, "Upload received — extracting text…");
+      const readyBook = await waitForBookReady(bookId, data.book?.title || file.name);
+
+      if (readyBook.language === "vi" || readyBook.language === "en") {
+        els.language.value = readyBook.language;
+        fillVoices(readyBook.language, { preferDefault: true });
+        if (readyBook.voice) {
+          els.voice.value = readyBook.voice;
         }
       }
 
-      await loadBookData(data.book.id);
+      await loadBookData(readyBook.id);
+      await refreshLibrary();
 
       const firstEnd = readyWindowEnd(0);
       setStatus(
         els.uploadStatus,
         `Preparing opening audio… (page 1 of ${state.pageCount})`
       );
-      await prepareBookAudio({
-        start: 0,
-        stopAfter: firstEnd,
-        statusEl: els.uploadStatus,
-        label: "Preparing opening audio",
-      });
+      try {
+        await prepareBookAudio({
+          start: 0,
+          stopAfter: firstEnd,
+          statusEl: els.uploadStatus,
+          label: "Preparing opening audio",
+        });
+        startBackgroundPrepare(firstEnd, 24);
+        setStatus(els.playerStatus, "");
+      } catch (prepErr) {
+        console.warn("Opening audio prepare failed", prepErr);
+        setStatus(
+          els.playerStatus,
+          `Book ready, but audio prep failed: ${prepErr.message}. Tap Play to retry.`,
+          true
+        );
+      }
 
-      setStatus(
-        els.uploadStatus,
-        `Ready — “${data.book.title}”. Opening player…`
-      );
-      startBackgroundPrepare(firstEnd, 24);
       showPlayer();
       enablePlayer(true);
-      setStatus(els.playerStatus, "");
-      setStatus(els.uploadStatus, `Ready — “${data.book.title}”`);
+      setStatus(els.uploadStatus, `Ready — “${readyBook.title}”`);
     } catch (err) {
       enablePlayer(false);
       setStatus(els.uploadStatus, err.message, true);
+      refreshLibrary().catch(() => {});
     } finally {
       state.uploading = false;
       els.file.value = "";
