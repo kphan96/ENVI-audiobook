@@ -1,0 +1,510 @@
+"""Audiobook Converter web server."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import shutil
+import uuid
+from pathlib import Path
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .pdf_extract import extract_document, pages_full_text
+from .progress import ProgressStore
+from .text_chunk import chunk_pages
+from .tts import synthesize_to_file
+from .voices import (
+    DEFAULT_VOICE,
+    SPEED_PRESETS,
+    VOICES,
+    detect_language_hint,
+    split_text_by_language,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = ROOT / "data"
+UPLOADS = DATA / "uploads"
+AUDIO = DATA / "audio"
+STATIC = ROOT / "static"
+DB_PATH = DATA / "library.db"
+
+for d in (UPLOADS, AUDIO, STATIC):
+    d.mkdir(parents=True, exist_ok=True)
+
+store = ProgressStore(DB_PATH)
+
+APP_VERSION = "1.0.0"
+
+app = FastAPI(title="EN-VI Audiobook", version=APP_VERSION)
+
+
+class ProgressUpdate(BaseModel):
+    chunk_index: int = Field(ge=0)
+    offset_seconds: float = Field(default=0, ge=0)
+    voice: str | None = None
+    speed: float | None = Field(default=None, gt=0.4, lt=2.5)
+
+
+class GenerateRequest(BaseModel):
+    voice: str | None = None
+    speed: float | None = Field(default=None, gt=0.4, lt=2.5)
+    force: bool = False
+
+
+class PrepareRequest(BaseModel):
+    voice: str | None = None
+    speed: float | None = Field(default=None, gt=0.4, lt=2.5)
+    start: int = Field(default=0, ge=0)
+    limit: int = Field(default=8, ge=1, le=40)
+    force: bool = False
+
+
+def _safe_title(name: str) -> str:
+    base = Path(name).stem
+    base = re.sub(r"[_\-]+", " ", base).strip()
+    return base or "Untitled"
+
+
+def _normalize_speed(speed: float | str | None, default: float = 1.0) -> float:
+    """Coerce UI/query speed values; reject NaN/Inf/blank."""
+    if speed is None or speed == "":
+        return default
+    try:
+        value = float(speed)
+    except (TypeError, ValueError):
+        return default
+    if value != value or value in (float("inf"), float("-inf")):  # NaN/Inf
+        return default
+    if value < 0.5 or value > 2.0:
+        return default
+    # Snap to common presets when close
+    presets = (0.75, 0.9, 1.0, 1.1, 1.25, 1.5)
+    nearest = min(presets, key=lambda p: abs(p - value))
+    if abs(nearest - value) < 0.05:
+        return nearest
+    return round(value, 2)
+
+
+def _book_audio_dir(book_id: str, voice: str, speed: float) -> Path:
+    speed = _normalize_speed(speed)
+    speed_key = f"{speed}".replace(".", "_")
+    voice_key = re.sub(r"[^A-Za-z0-9_-]", "_", voice)
+    path = AUDIO / book_id / f"{voice_key}_{speed_key}"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _audio_path(book_id: str, chunk_index: int, voice: str, speed: float) -> Path:
+    # v3 = bilingual column speech (invalidates older interleaved caches)
+    return (
+        _book_audio_dir(book_id, voice, _normalize_speed(speed))
+        / f"chunk_{chunk_index:05d}_v3.mp3"
+    )
+
+
+@app.get("/api/health")
+def health() -> dict:
+    return {"ok": True, "version": APP_VERSION}
+
+
+@app.get("/api/voices")
+def list_voices() -> dict:
+    return {
+        "voices": VOICES,
+        "defaults": DEFAULT_VOICE,
+        "speeds": SPEED_PRESETS,
+    }
+
+
+def _purge_book_files(book_id: str) -> None:
+    audio_dir = AUDIO / book_id
+    if audio_dir.exists():
+        shutil.rmtree(audio_dir, ignore_errors=True)
+    for path in UPLOADS.glob(f"{book_id}.*"):
+        path.unlink(missing_ok=True)
+
+
+@app.get("/api/books")
+def list_books() -> dict:
+    books = store.list_books()
+    return {"books": books}
+
+
+@app.delete("/api/books")
+def clear_library() -> dict:
+    ids = store.clear_library()
+    for book_id in ids:
+        _purge_book_files(book_id)
+    # Also sweep orphaned audio folders
+    if AUDIO.exists():
+        for child in AUDIO.iterdir():
+            if child.is_dir() and child.name != "_smoke":
+                shutil.rmtree(child, ignore_errors=True)
+    return {"ok": True, "deleted": len(ids)}
+
+
+@app.get("/api/books/{book_id}")
+def get_book(book_id: str) -> dict:
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+    return book
+
+
+@app.delete("/api/books/{book_id}")
+def delete_book(book_id: str) -> dict:
+    if not store.delete_book(book_id):
+        raise HTTPException(404, "Book not found")
+    _purge_book_files(book_id)
+    return {"ok": True, "book_id": book_id}
+
+
+@app.get("/api/books/{book_id}/chunks")
+def get_chunks(book_id: str) -> dict:
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+    chunks = store.get_chunks(book_id)
+    # Omit full text dump for huge books in listing — return previews + counts
+    slim = [
+        {
+            "index": c["index"],
+            "page": c["page"],
+            "preview": c["text"][:140],
+            "chars": len(c["text"]),
+        }
+        for c in chunks
+    ]
+    return {"book_id": book_id, "chunks": slim, "count": len(slim)}
+
+
+@app.get("/api/books/{book_id}/chunks/{chunk_index}")
+def get_chunk(book_id: str, chunk_index: int) -> dict:
+    chunk = store.get_chunk(book_id, chunk_index)
+    if not chunk:
+        raise HTTPException(404, "Chunk not found")
+    return chunk
+
+
+@app.post("/api/books/upload")
+async def upload_book(
+    file: UploadFile = File(...),
+    language: str = Form("auto"),
+    voice: str = Form(""),
+    speed: float = Form(1.0),
+) -> dict:
+    if not file.filename:
+        raise HTTPException(400, "Missing filename")
+
+    suffix = Path(file.filename).suffix.lower()
+    if suffix not in {".pdf", ".txt", ".md", ".text", ".docx", ".doc"}:
+        raise HTTPException(400, "Only PDF, Word (.docx), or TXT files are supported")
+
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(400, "Empty file")
+
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    book_id = f"{digest}-{uuid.uuid4().hex[:6]}"
+    dest = UPLOADS / f"{book_id}{suffix}"
+    dest.write_bytes(raw)
+
+    try:
+        pages, page_meta = extract_document(dest)
+    except ValueError as exc:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(400, str(exc)) from exc
+
+    text = pages_full_text(pages)
+    if not text.strip():
+        dest.unlink(missing_ok=True)
+        raise HTTPException(400, "No extractable text found in this file")
+
+    lang = language if language in {"en", "vi"} else detect_language_hint(text)
+    chosen_voice = (voice or "").strip()
+    # Keep the selected voice only when it matches the book language;
+    # otherwise switch to that language's default (fixes Auto → Vietnamese).
+    prefix = "vi-" if lang == "vi" else "en-"
+    if not chosen_voice.lower().startswith(prefix):
+        chosen_voice = DEFAULT_VOICE[lang]
+    chunks, page_count = chunk_pages(pages, language=lang)
+    if not chunks:
+        raise HTTPException(400, "Could not split text into readable chunks")
+
+    store.create_book(
+        book_id=book_id,
+        title=_safe_title(file.filename),
+        source_name=file.filename,
+        language=lang,
+        voice=chosen_voice,
+        speed=_normalize_speed(speed),
+        chunks=[{"index": c.index, "text": c.text, "page": c.page} for c in chunks],
+        page_count=page_count,
+        pages=[{"page": p["page"], "text": p.get("text") or ""} for p in pages],
+    )
+
+    book = store.get_book(book_id)
+    return {
+        "book": book,
+        "pages": page_meta,
+        "sample": chunks[0].text[:240],
+        "message": "Upload complete. Generate audio and press Continue or Play.",
+    }
+
+
+@app.get("/api/books/{book_id}/pages")
+def list_pages(book_id: str) -> dict:
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+    pages = store.get_page_index(book_id)
+    # Legacy books without page tags: synthesize one soft page per chunk
+    if not pages or all(not p.get("has_text") for p in pages):
+        chunks = store.get_chunks(book_id)
+        if chunks and all(c.get("page") is None for c in chunks):
+            pages = [
+                {
+                    "page": i + 1,
+                    "first_chunk": c["index"],
+                    "last_chunk": c["index"],
+                    "chunk_count": 1,
+                    "preview": c["text"][:140],
+                    "has_text": True,
+                }
+                for i, c in enumerate(chunks)
+            ]
+            return {
+                "book_id": book_id,
+                "page_count": len(pages),
+                "pages": pages,
+                "legacy": True,
+            }
+    return {
+        "book_id": book_id,
+        "page_count": book.get("page_count") or len(pages) or 1,
+        "pages": pages,
+        "legacy": False,
+    }
+
+
+@app.get("/api/books/{book_id}/pages/{page}")
+def get_page(book_id: str, page: int) -> dict:
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+    if page < 1:
+        raise HTTPException(400, "page must be >= 1")
+
+    page_text = store.get_page_text(book_id, page)
+    chunks = store.get_page_chunks(book_id, page)
+    if not chunks:
+        # Legacy fallback: treat page number as 1-based chunk index
+        legacy = store.get_chunk(book_id, page - 1)
+        if legacy and legacy.get("page") is None:
+            chunks = [legacy]
+            page_text = legacy["text"]
+        elif page_text is None or not str(page_text).strip():
+            return {
+                "book_id": book_id,
+                "page": page,
+                "text": "",
+                "chunks": [],
+                "first_chunk": None,
+                "empty": True,
+            }
+
+    if page_text is None:
+        page_text = "\n\n".join(c["text"] for c in chunks)
+
+    return {
+        "book_id": book_id,
+        "page": page,
+        "text": page_text,
+        "chunks": [
+            {"index": c["index"], "text": c["text"], "preview": c["text"][:120]}
+            for c in chunks
+        ],
+        "first_chunk": chunks[0]["index"] if chunks else None,
+        "empty": not bool(str(page_text).strip()),
+    }
+
+
+def _preferred_voice(book: dict, requested: str | None) -> str:
+    return (requested or book["progress"].get("voice") or book["voice"] or "").strip()
+
+
+@app.post("/api/books/{book_id}/prepare")
+async def prepare_book_audio(book_id: str, body: PrepareRequest) -> dict:
+    """Generate MP3s for a batch of chunks so playback does not wait on TTS."""
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+
+    preferred = _preferred_voice(book, body.voice) or DEFAULT_VOICE["en"]
+    raw_speed = body.speed if body.speed is not None else book["progress"].get("speed") or book["speed"]
+    speed = _normalize_speed(raw_speed)
+    total = int(book.get("chunk_count") or 0)
+    start = min(body.start, total)
+    end = min(start + body.limit, total)
+
+    prepared = 0
+    cached = 0
+    failed: list[dict] = []
+
+    for index in range(start, end):
+        chunk = store.get_chunk(book_id, index)
+        if not chunk:
+            failed.append({"index": index, "error": "missing chunk"})
+            continue
+        path = _audio_path(book_id, index, preferred, speed)
+        if path.exists() and path.stat().st_size > 0 and not body.force:
+            cached += 1
+            prepared += 1
+            continue
+        try:
+            await synthesize_to_file(chunk["text"], path, voice=preferred, speed=speed)
+            prepared += 1
+        except Exception as exc:  # noqa: BLE001
+            failed.append({"index": index, "error": str(exc)})
+
+    next_index = end
+    return {
+        "book_id": book_id,
+        "voice": preferred,
+        "speed": speed,
+        "start": start,
+        "end": end,
+        "next_index": next_index,
+        "total": total,
+        "prepared": prepared,
+        "cached": cached,
+        "failed": failed,
+        "done": next_index >= total,
+    }
+
+
+@app.post("/api/books/{book_id}/chunks/{chunk_index}/audio")
+async def generate_chunk_audio(book_id: str, chunk_index: int, body: GenerateRequest) -> dict:
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+    chunk = store.get_chunk(book_id, chunk_index)
+    if not chunk:
+        raise HTTPException(404, "Chunk not found")
+
+    preferred = _preferred_voice(book, body.voice) or DEFAULT_VOICE["en"]
+    raw_speed = body.speed if body.speed is not None else book["progress"].get("speed") or book["speed"]
+    speed = _normalize_speed(raw_speed)
+    # Cache by preferred voice; file may contain mixed EN/VI audio runs
+    path = _audio_path(book_id, chunk_index, preferred, speed)
+
+    if path.exists() and path.stat().st_size > 0 and not body.force:
+        langs = {lang for lang, _seg in split_text_by_language(chunk["text"])}
+        segment_lang = "mixed" if len(langs) > 1 else (next(iter(langs)) if langs else "en")
+        return {
+            "book_id": book_id,
+            "chunk_index": chunk_index,
+            "url": f"/api/books/{book_id}/chunks/{chunk_index}/audio?voice={preferred}&speed={speed}",
+            "cached": True,
+            "voice": preferred,
+            "speed": speed,
+            "lang": segment_lang,
+        }
+
+    try:
+        _path, segment_lang = await synthesize_to_file(
+            chunk["text"], path, voice=preferred, speed=speed
+        )
+    except Exception as exc:
+        raise HTTPException(502, f"TTS failed: {exc}") from exc
+
+    return {
+        "book_id": book_id,
+        "chunk_index": chunk_index,
+        "url": f"/api/books/{book_id}/chunks/{chunk_index}/audio?voice={preferred}&speed={speed}",
+        "cached": False,
+        "voice": preferred,
+        "speed": speed,
+        "lang": segment_lang,
+    }
+
+
+@app.get("/api/books/{book_id}/chunks/{chunk_index}/audio")
+async def get_chunk_audio(
+    book_id: str,
+    chunk_index: int,
+    voice: str | None = None,
+    speed: float | None = None,
+) -> FileResponse:
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+
+    chunk = store.get_chunk(book_id, chunk_index)
+    if not chunk:
+        raise HTTPException(404, "Chunk not found")
+
+    preferred = _preferred_voice(book, voice) or DEFAULT_VOICE["en"]
+    raw_speed = speed if speed is not None else book["progress"].get("speed") or book["speed"]
+    speed = _normalize_speed(raw_speed)
+    path = _audio_path(book_id, chunk_index, preferred, speed)
+
+    if not path.exists() or path.stat().st_size == 0:
+        try:
+            await synthesize_to_file(chunk["text"], path, voice=preferred, speed=speed)
+        except Exception as exc:
+            raise HTTPException(502, f"TTS failed: {exc}") from exc
+
+    return FileResponse(
+        path,
+        media_type="audio/mpeg",
+        filename=f"{book_id}_{chunk_index}.mp3",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.get("/api/books/{book_id}/progress")
+def get_progress(book_id: str) -> dict:
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+    return {"book_id": book_id, "progress": book["progress"], "chunk_count": book["chunk_count"]}
+
+
+def _update_progress(book_id: str, body: ProgressUpdate) -> dict:
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+    if body.chunk_index >= book["chunk_count"]:
+        raise HTTPException(400, "chunk_index out of range")
+    progress = store.save_progress(
+        book_id,
+        chunk_index=body.chunk_index,
+        offset_seconds=body.offset_seconds,
+        voice=body.voice,
+        speed=_normalize_speed(body.speed) if body.speed is not None else None,
+    )
+    return {"book_id": book_id, "progress": progress}
+
+
+@app.put("/api/books/{book_id}/progress")
+def put_progress(book_id: str, body: ProgressUpdate) -> dict:
+    return _update_progress(book_id, body)
+
+
+@app.post("/api/books/{book_id}/progress")
+def post_progress(book_id: str, body: ProgressUpdate) -> dict:
+    """POST alias so browsers can use sendBeacon on unload."""
+    return _update_progress(book_id, body)
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(STATIC / "index.html")
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")

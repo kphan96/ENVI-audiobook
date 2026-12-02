@@ -1,0 +1,1033 @@
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  const els = {
+    viewHome: $("viewHome"),
+    viewPlayer: $("viewPlayer"),
+    file: $("file"),
+    drop: $("drop"),
+    language: $("language"),
+    speed: $("speed"),
+    voice: $("voice"),
+    clearLibBtn: $("clearLibBtn"),
+    uploadStatus: $("uploadStatus"),
+    library: $("library"),
+    nowReading: $("nowReading"),
+    barFill: $("barFill"),
+    pageLabel: $("pageLabel"),
+    pageSlider: $("pageSlider"),
+    playPageBtn: $("playPageBtn"),
+    bookTitle: $("bookTitle"),
+    audio: $("audio"),
+    backBtn: $("backBtn"),
+    continueBtn: $("continueBtn"),
+    playerStatus: $("playerStatus"),
+    appVersion: $("appVersion"),
+  };
+
+  const state = {
+    voices: { en: [], vi: [] },
+    book: null,
+    chunkCount: 0,
+    chunkIndex: 0,
+    pageCount: 1,
+    page: 1,
+    pages: [],
+    pageChunks: [],
+    pageText: "",
+    playing: false,
+    advancing: false,
+    saveTimer: null,
+    prefetching: new Set(),
+    seekingPage: false,
+    prepareAbort: null,
+    ignorePause: false,
+    audioReady: false,
+    uploading: false,
+    openingBook: false,
+    pageLoadToken: 0,
+  };
+
+  const SPEED_OPTIONS = ["0.75", "0.9", "1.0", "1.1", "1.25", "1.5"];
+
+  function setStatus(el, msg, isError = false) {
+    if (!el) return;
+    el.textContent = msg || "";
+    el.classList.toggle("error", !!isError);
+  }
+
+  function abortPrepare(clearStatus = false) {
+    if (state.prepareAbort) {
+      state.prepareAbort.aborted = true;
+      state.prepareAbort = null;
+    }
+    if (clearStatus) {
+      setStatus(els.uploadStatus, "");
+    }
+  }
+
+  function showHome() {
+    abortPrepare(true);
+    els.viewHome.classList.remove("hidden");
+    els.viewPlayer.classList.add("hidden");
+  }
+
+  function showPlayer() {
+    els.viewHome.classList.add("hidden");
+    els.viewPlayer.classList.remove("hidden");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function normalizeSpeed(value) {
+    const n = typeof value === "number" ? value : parseFloat(value);
+    if (!Number.isFinite(n) || n <= 0) return 1.0;
+    let best = 1.0;
+    let bestDist = Infinity;
+    for (const opt of SPEED_OPTIONS) {
+      const v = parseFloat(opt);
+      const dist = Math.abs(v - n);
+      if (dist < bestDist) {
+        best = v;
+        bestDist = dist;
+      }
+    }
+    return best;
+  }
+
+  function speedOptionValue(value) {
+    const n = normalizeSpeed(value);
+    return SPEED_OPTIONS.find((opt) => parseFloat(opt) === n) || "1.0";
+  }
+
+  function currentSpeed() {
+    return normalizeSpeed(els.speed.value || "1.0");
+  }
+
+  function setSpeedControl(value) {
+    els.speed.value = speedOptionValue(value);
+  }
+
+  async function api(path, options = {}) {
+    const res = await fetch(path, options);
+    let data = null;
+    const ct = res.headers.get("content-type") || "";
+    if (ct.includes("application/json")) {
+      data = await res.json();
+    } else if (!res.ok) {
+      data = { detail: await res.text() };
+    }
+    if (!res.ok) {
+      const detail = data?.detail || res.statusText;
+      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    }
+    return data;
+  }
+
+  function fillVoices(lang, { preferDefault = false } = {}) {
+    const current = els.voice.value;
+    els.voice.innerHTML = "";
+
+    const groups = [
+      { key: "en", label: "English", voices: state.voices.en || [] },
+      { key: "vi", label: "Vietnamese", voices: state.voices.vi || [] },
+    ];
+
+    for (const group of groups) {
+      if (!group.voices.length) continue;
+      const header = document.createElement("optgroup");
+      header.label = group.label;
+      for (const v of group.voices) {
+        const opt = document.createElement("option");
+        opt.value = v.id;
+        opt.textContent = v.name;
+        header.appendChild(opt);
+      }
+      els.voice.appendChild(header);
+    }
+
+    const defaults = {
+      en: state.voices.en?.[0]?.id,
+      vi: state.voices.vi?.[0]?.id,
+    };
+
+    if (preferDefault && lang && defaults[lang]) {
+      els.voice.value = defaults[lang];
+    } else if ([...els.voice.options].some((o) => o.value === current)) {
+      els.voice.value = current;
+    } else if (lang === "vi" && defaults.vi) {
+      els.voice.value = defaults.vi;
+    } else if (defaults.en) {
+      els.voice.value = defaults.en;
+    }
+  }
+
+  async function loadVoices() {
+    const data = await api("/api/voices");
+    state.voices = data.voices;
+    state.voiceDefaults = data.defaults || {};
+    fillVoices(els.language.value === "auto" ? null : els.language.value);
+    const lang = els.language.value === "vi" ? "vi" : "en";
+    if (data.defaults?.[lang]) els.voice.value = data.defaults[lang];
+  }
+
+  async function loadVersion() {
+    if (!els.appVersion) return;
+    try {
+      const data = await api("/api/health");
+      const version = data?.version ? String(data.version) : "";
+      els.appVersion.textContent = version ? `v${version}` : "";
+    } catch {
+      els.appVersion.textContent = "";
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;");
+  }
+
+  function resetPlayer() {
+    state.book = null;
+    state.chunkCount = 0;
+    state.chunkIndex = 0;
+    state.pageCount = 1;
+    state.page = 1;
+    state.pages = [];
+    state.pageChunks = [];
+    els.nowReading.textContent = "No book loaded yet.";
+    els.pageLabel.textContent = "Page 0/0";
+    els.bookTitle.textContent = "—";
+    els.barFill.style.width = "0%";
+    els.audio.removeAttribute("src");
+    els.audio.load();
+    setupPageControls(1, 1);
+    enablePlayer(false);
+    setStatus(els.playerStatus, "");
+    showHome();
+  }
+
+  function renderLibrary(books) {
+    els.library.innerHTML = "";
+    if (!books.length) {
+      const li = document.createElement("li");
+      li.className = "empty";
+      li.innerHTML = "<div>No books yet — drop or choose a file</div>";
+      els.library.appendChild(li);
+      return;
+    }
+    for (const b of books) {
+      const li = document.createElement("li");
+      if (state.book?.id === b.id) li.classList.add("active");
+
+      const info = document.createElement("div");
+      info.className = "book-info";
+      const pageHint = b.page_count ? `${b.page_count} pages` : `${b.chunk_count} sections`;
+      info.innerHTML = `<strong>${escapeHtml(b.title)}</strong><div class="meta">${escapeHtml(
+        (b.language || "").toUpperCase()
+      )} · ${pageHint}</div>`;
+
+      const actions = document.createElement("div");
+      actions.className = "lib-actions";
+
+      const play = document.createElement("button");
+      play.type = "button";
+      play.className = "play-book";
+      play.textContent = "Play";
+      play.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openBookForPlay(b.id).catch((err) =>
+          setStatus(els.uploadStatus, err.message, true)
+        );
+      });
+
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "delete-book";
+      del.textContent = "Delete";
+      del.addEventListener("click", (e) => {
+        e.stopPropagation();
+        deleteBook(b.id, b.title).catch((err) =>
+          setStatus(els.uploadStatus, err.message, true)
+        );
+      });
+
+      actions.appendChild(play);
+      actions.appendChild(del);
+      li.appendChild(info);
+      li.appendChild(actions);
+      els.library.appendChild(li);
+    }
+  }
+
+  async function deleteBook(bookId, title) {
+    if (!confirm(`Delete “${title}” from the library?\n\nThis cannot be undone.`)) return;
+    await api(`/api/books/${bookId}`, { method: "DELETE" });
+    if (state.book?.id === bookId) resetPlayer();
+    setStatus(els.uploadStatus, `Deleted “${title}”.`);
+    await refreshLibrary();
+  }
+
+  async function clearLibrary() {
+    if (!confirm("Clear the entire library?\n\nThis removes all books, progress, and cached audio.")) {
+      return;
+    }
+    const data = await api("/api/books", { method: "DELETE" });
+    resetPlayer();
+    setStatus(els.uploadStatus, `Library cleared (${data.deleted || 0} book(s) removed).`);
+    await refreshLibrary();
+  }
+
+  async function refreshLibrary() {
+    const data = await api("/api/books");
+    renderLibrary(data.books || []);
+  }
+
+  function setupPageControls(pageCount, page) {
+    state.pageCount = Math.max(1, pageCount || 1);
+    state.page = Math.min(Math.max(1, page || 1), state.pageCount);
+    els.pageSlider.min = "1";
+    els.pageSlider.max = String(state.pageCount);
+    els.pageSlider.value = String(state.page);
+    els.pageLabel.textContent = `Page ${state.page}/${state.pageCount}`;
+    const on = !!state.book && state.audioReady;
+    els.pageSlider.disabled = !on;
+    els.playPageBtn.disabled = !on;
+  }
+
+  function pageInfo(page) {
+    return state.pages.find((p) => p.page === page) || null;
+  }
+
+  function updateProgressUI() {
+    const totalPages = state.pageCount || 0;
+    const page = state.page || 1;
+    els.pageLabel.textContent = totalPages ? `Page ${page}/${totalPages}` : "Page 0/0";
+    els.bookTitle.textContent = state.book?.title || "—";
+
+    const info = pageInfo(page);
+    const first = info?.first_chunk;
+    const last = info?.last_chunk;
+    if (first != null && last != null && last >= first) {
+      const local = state.chunkIndex - first + 1;
+      const total = last - first + 1;
+      const frac =
+        local - 1 + (els.audio.duration ? els.audio.currentTime / els.audio.duration : 0);
+      const pct = (frac / total) * 100;
+      els.barFill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+    } else {
+      els.barFill.style.width = "0%";
+    }
+
+    if (!state.seekingPage) {
+      els.pageSlider.value = String(page);
+    }
+  }
+
+  function enablePlayer(on) {
+    state.audioReady = !!on;
+    els.continueBtn.disabled = !on;
+    els.playPageBtn.disabled = !on;
+    els.pageSlider.disabled = !on;
+    if (!on) setPlayStopUi(false);
+  }
+
+  function setPlayStopUi(playing) {
+    state.playing = !!playing;
+    if (playing) {
+      els.playPageBtn.textContent = "Stop";
+      els.playPageBtn.classList.remove("accent");
+      els.playPageBtn.classList.add("stop");
+    } else {
+      els.playPageBtn.textContent = "Play";
+      els.playPageBtn.classList.remove("stop");
+      els.playPageBtn.classList.add("accent");
+    }
+  }
+
+  function stopPlayback() {
+    state.ignorePause = true;
+    try {
+      els.audio.pause();
+    } catch (_) {
+      /* ignore */
+    }
+    setPlayStopUi(false);
+    setTimeout(() => {
+      state.ignorePause = false;
+    }, 200);
+    scheduleSave();
+  }
+
+  function readyWindowEnd(fromIndex) {
+    const page = state.pages.find(
+      (p) =>
+        p.first_chunk != null &&
+        fromIndex >= p.first_chunk &&
+        fromIndex <= (p.last_chunk ?? p.first_chunk)
+    );
+    if (page?.last_chunk != null) {
+      return Math.min(page.last_chunk + 1, state.chunkCount);
+    }
+    return Math.min(fromIndex + 6, state.chunkCount);
+  }
+
+  function normalizeForMatch(s) {
+    return String(s || "")
+      .replace(/\s+/g, " ")
+      .replace(/["""''«»]/g, '"')
+      .replace(/[.?!…,;:]+$/g, "")
+      .trim();
+  }
+
+  function significantWords(s) {
+    return normalizeForMatch(s)
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((w) => w.length > 2 && !/^\d+([./]\d+)*$/.test(w));
+  }
+
+  function overlapRatio(para, chunk) {
+    const pw = new Set(significantWords(para));
+    const cw = significantWords(chunk);
+    if (!cw.length || !pw.size) return 0;
+    let hits = 0;
+    for (const w of cw) {
+      if (pw.has(w)) hits += 1;
+    }
+    return hits / cw.length;
+  }
+
+  function splitDisplayUnits(pageText) {
+    /** Paragraph-like units for highlight (keep EN|VI table cells separate). */
+    const units = [];
+    for (const block of String(pageText || "").split(/\n+/)) {
+      const line = block.trim();
+      if (!line) continue;
+      if (line.includes(" | ")) {
+        for (const part of line.split(/\s*\|\s*/)) {
+          const p = part.trim();
+          if (p) units.push(p);
+        }
+      } else {
+        units.push(line);
+      }
+    }
+    return units;
+  }
+
+  function activeUnitIndexes(units, chunkText) {
+    const chunk = (chunkText || "").trim();
+    if (!chunk || !units.length) return [];
+
+    const scores = units.map((u, i) => ({ i, score: overlapRatio(u, chunk) }));
+    scores.sort((a, b) => b.score - a.score);
+    const best = scores[0];
+    if (!best || best.score < 0.28) return [];
+
+    // Full paragraph(s) that clearly contain this spoken section
+    const picked = new Set(
+      scores.filter((s) => s.score >= Math.max(0.45, best.score * 0.85)).map((s) => s.i)
+    );
+    if (!picked.size) picked.add(best.i);
+
+    // If the spoken chunk clearly continues into the next unit, include it
+    const ordered = [...picked].sort((a, b) => a - b);
+    const last = ordered[ordered.length - 1];
+    if (last + 1 < units.length && overlapRatio(units[last + 1], chunk) >= 0.4) {
+      picked.add(last + 1);
+    }
+    return [...picked].sort((a, b) => a - b);
+  }
+
+  function renderPageText(pageText, chunks, activeChunkIndex) {
+    const full = (pageText || "").trim();
+    if (!full && !chunks?.length) {
+      els.nowReading.textContent = "(This page has no extractable text.)";
+      return;
+    }
+
+    const active = chunks?.find((c) => c.index === activeChunkIndex);
+    const units = splitDisplayUnits(full);
+
+    if (units.length) {
+      const activeSet = new Set(
+        active ? activeUnitIndexes(units, active.text || "") : []
+      );
+      const html = units
+        .map((unit, i) => {
+          const esc = escapeHtml(unit);
+          if (activeSet.has(i)) {
+            return `<span class="active-chunk">${esc}</span>`;
+          }
+          return `<span>${esc}</span>`;
+        })
+        .join("\n\n");
+      els.nowReading.innerHTML = html;
+      scrollActiveChunkIntoView();
+      return;
+    }
+
+    // Last resort: chunk list
+    if (chunks?.length) {
+      els.nowReading.innerHTML = chunks
+        .map((c) => {
+          const text = escapeHtml(c.text || c.preview || "");
+          if (c.index === activeChunkIndex) {
+            return `<span class="active-chunk">${text}</span>`;
+          }
+          return `<span>${text}</span>`;
+        })
+        .join("\n\n");
+      scrollActiveChunkIntoView();
+      return;
+    }
+
+    els.nowReading.textContent = full;
+  }
+
+  function scrollActiveChunkIntoView() {
+    const activeEl = els.nowReading.querySelector(".active-chunk");
+    if (!activeEl) return;
+    activeEl.scrollIntoView({ block: "center", behavior: "smooth", inline: "nearest" });
+  }
+
+  async function loadPageView(page, { activeChunk = null } = {}) {
+    if (!state.book) return null;
+    const data = await api(`/api/books/${state.book.id}/pages/${page}`);
+    state.page = page;
+    state.pageChunks = data.chunks || [];
+    state.pageText = data.text || "";
+    if (data.empty) {
+      els.nowReading.textContent = "(This page has no extractable text.)";
+    } else {
+      renderPageText(state.pageText, state.pageChunks, activeChunk);
+    }
+    updateProgressUI();
+    return data;
+  }
+
+  async function loadBookData(bookId) {
+    const book = await api(`/api/books/${bookId}`);
+    const pageData = await api(`/api/books/${bookId}/pages`);
+    state.book = book;
+    state.chunkCount = book.chunk_count;
+    state.chunkIndex = book.progress?.chunk_index || 0;
+    state.pages = pageData.pages || [];
+    state.pageCount = pageData.page_count || book.page_count || 1;
+    state.page =
+      book.progress?.page ||
+      state.pages.find((p) => {
+        return (
+          p.first_chunk != null &&
+          state.chunkIndex >= p.first_chunk &&
+          state.chunkIndex <= p.last_chunk
+        );
+      })?.page ||
+      1;
+
+    const bookLang = book.language === "vi" ? "vi" : "en";
+    els.language.value = bookLang;
+    fillVoices(bookLang, { preferDefault: true });
+    const savedVoice = book.progress?.voice || book.voice;
+    const voiceMatchesLang =
+      savedVoice &&
+      ((bookLang === "vi" && savedVoice.toLowerCase().startsWith("vi-")) ||
+        (bookLang === "en" && savedVoice.toLowerCase().startsWith("en-")));
+    if (
+      voiceMatchesLang &&
+      [...els.voice.options].some((o) => o.value === savedVoice)
+    ) {
+      els.voice.value = savedVoice;
+    } else if (state.voiceDefaults?.[bookLang]) {
+      els.voice.value = state.voiceDefaults[bookLang];
+    }
+    if (book.progress?.speed != null || book.speed != null) {
+      setSpeedControl(book.progress?.speed ?? book.speed);
+    } else {
+      setSpeedControl(1.0);
+    }
+
+    setupPageControls(state.pageCount, state.page);
+    enablePlayer(false);
+    await loadPageView(state.page, { activeChunk: state.chunkIndex });
+    await refreshLibrary();
+    return book;
+  }
+
+  async function openBookForPlay(bookId) {
+    if (state.openingBook || state.uploading) return;
+    state.openingBook = true;
+    // Stop any leftover full-book prepare so Play is responsive again
+    abortPrepare(true);
+    setStatus(els.uploadStatus, "Opening book…");
+    try {
+      const book = await loadBookData(bookId);
+      showPlayer();
+      setStatus(els.playerStatus, `Preparing audio for “${book.title}”…`);
+
+      const from = state.chunkIndex;
+      const until = readyWindowEnd(from);
+      await prepareBookAudio({
+        start: from,
+        stopAfter: Math.max(until, from + 1),
+        statusEl: els.playerStatus,
+        label: "Preparing audio",
+      });
+      enablePlayer(true);
+      setStatus(els.playerStatus, "");
+      // Only warm a short window ahead — not the whole book (that blocked Library Play)
+      startBackgroundPrepare(until, 24);
+    } catch (err) {
+      setStatus(els.uploadStatus, err.message, true);
+      throw err;
+    } finally {
+      state.openingBook = false;
+    }
+  }
+
+  function scheduleSave() {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = setTimeout(saveProgress, 400);
+  }
+
+  async function saveProgress() {
+    if (!state.book) return;
+    try {
+      await api(`/api/books/${state.book.id}/progress`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chunk_index: state.chunkIndex,
+          offset_seconds: els.audio.currentTime || 0,
+          voice: els.voice.value,
+          speed: currentSpeed(),
+        }),
+      });
+      if (state.book.progress) {
+        state.book.progress.chunk_index = state.chunkIndex;
+        state.book.progress.offset_seconds = els.audio.currentTime || 0;
+        state.book.progress.page = state.page;
+      }
+    } catch (err) {
+      console.warn("Progress save failed", err);
+    }
+  }
+
+  async function prepareBookAudio({
+    start = 0,
+    statusEl = els.uploadStatus,
+    label = "Preparing audio",
+    stopAfter = null,
+  } = {}) {
+    if (!state.book) return { done: true, next_index: 0, total: 0 };
+    if (state.prepareAbort) {
+      state.prepareAbort.aborted = true;
+    }
+    const token = { aborted: false };
+    state.prepareAbort = token;
+
+    let index = Math.max(0, start);
+    let last = null;
+    while (!token.aborted && index < state.chunkCount) {
+      if (stopAfter != null && index >= stopAfter) break;
+      if (statusEl) {
+        const endHint = stopAfter != null ? Math.min(stopAfter, state.chunkCount) : state.chunkCount;
+        setStatus(
+          statusEl,
+          `${label}… ${Math.min(index + 1, endHint)} / ${endHint}`
+        );
+      }
+      last = await api(`/api/books/${state.book.id}/prepare`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          voice: els.voice.value,
+          speed: currentSpeed(),
+          start: index,
+          limit: 6,
+        }),
+      });
+      if (token.aborted) break;
+      index = last.next_index;
+      if (last.done) break;
+    }
+    return last || { done: index >= state.chunkCount, next_index: index, total: state.chunkCount };
+  }
+
+  function startBackgroundPrepare(fromIndex, maxChunks = 24) {
+    if (!state.book || fromIndex >= state.chunkCount) return;
+    const stopAfter = Math.min(fromIndex + maxChunks, state.chunkCount);
+    prepareBookAudio({
+      start: fromIndex,
+      stopAfter,
+      statusEl: null, // do not spam home status with 312/983
+      label: "Preparing audio",
+    }).catch((err) => {
+      console.warn("Background prepare failed", err);
+    });
+  }
+
+  async function ensureAudio(index, { play = false, offset = 0 } = {}) {
+    if (!state.book) return;
+    const preferredVoice = els.voice.value;
+    const speed = currentSpeed();
+    setSpeedControl(speed);
+
+    const genPromise = api(`/api/books/${state.book.id}/chunks/${index}/audio`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ voice: preferredVoice, speed }),
+    });
+    const prepareTimer = setTimeout(() => {
+      setStatus(els.playerStatus, "Preparing audio…");
+    }, 350);
+    let generated;
+    try {
+      generated = await genPromise;
+    } finally {
+      clearTimeout(prepareTimer);
+    }
+
+    const voice = generated?.voice || preferredVoice;
+    const baseUrl =
+      generated?.url ||
+      `/api/books/${state.book.id}/chunks/${index}/audio?voice=${encodeURIComponent(
+        voice
+      )}&speed=${encodeURIComponent(speed)}`;
+    const url = generated?.cached
+      ? baseUrl
+      : `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}t=${Date.now()}`;
+
+    state.chunkIndex = index;
+    const chunkMeta = await api(`/api/books/${state.book.id}/chunks/${index}`);
+    const page = chunkMeta.page || state.page || 1;
+    // Always refresh page view so the next paragraph highlight advances
+    await loadPageView(page, { activeChunk: index });
+
+    state.ignorePause = true;
+    els.audio.src = url;
+    await new Promise((resolve, reject) => {
+      const onReady = () => {
+        cleanup();
+        resolve();
+      };
+      const onErr = () => {
+        cleanup();
+        reject(new Error(`Audio failed to load`));
+      };
+      const cleanup = () => {
+        els.audio.removeEventListener("canplay", onReady);
+        els.audio.removeEventListener("error", onErr);
+      };
+      els.audio.addEventListener("canplay", onReady);
+      els.audio.addEventListener("error", onErr);
+      els.audio.load();
+    });
+
+    if (offset > 0 && Number.isFinite(offset)) {
+      try {
+        els.audio.currentTime = offset;
+      } catch (_) {
+        /* ignore */
+      }
+    }
+
+    if (play) {
+      try {
+        await els.audio.play();
+        setPlayStopUi(true);
+      } catch (err) {
+        setPlayStopUi(false);
+        throw new Error(
+          `Playback blocked or failed: ${err?.message || err}. Press Play again.`
+        );
+      } finally {
+        setTimeout(() => {
+          state.ignorePause = false;
+        }, 250);
+      }
+      setStatus(els.playerStatus, `Playing page ${state.page} of ${state.pageCount}`);
+    } else {
+      state.ignorePause = false;
+      setPlayStopUi(false);
+      setStatus(els.playerStatus, `Page ${state.page} ready`);
+    }
+
+    prefetchAhead(index + 1, 4);
+    scheduleSave();
+  }
+
+  async function playNextChunk() {
+    if (!state.book || state.advancing) return;
+    state.advancing = true;
+    state.ignorePause = true;
+    try {
+      saveProgress().catch(() => {});
+      let next = state.chunkIndex + 1;
+      while (next < state.chunkCount) {
+        try {
+          await ensureAudio(next, { play: true, offset: 0 });
+          return;
+        } catch (err) {
+          console.warn(`Chunk ${next} failed, trying next`, err);
+          setStatus(els.playerStatus, `Section ${next + 1} failed, continuing…`, true);
+          next += 1;
+        }
+      }
+      setStatus(els.playerStatus, "Finished the book.");
+      setPlayStopUi(false);
+      await saveProgress();
+    } finally {
+      state.advancing = false;
+      state.ignorePause = false;
+    }
+  }
+
+  async function prefetch(index) {
+    if (!state.book || index < 0 || index >= state.chunkCount) return;
+    const key = `${index}:${els.voice.value}:${els.speed.value}`;
+    if (state.prefetching.has(key)) return;
+    state.prefetching.add(key);
+    try {
+      await api(`/api/books/${state.book.id}/chunks/${index}/audio`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          voice: els.voice.value,
+          speed: currentSpeed(),
+        }),
+      });
+    } catch (_) {
+      /* prefetch best-effort */
+    } finally {
+      state.prefetching.delete(key);
+    }
+  }
+
+  function prefetchAhead(startIndex, count) {
+    for (let i = 0; i < count; i += 1) {
+      prefetch(startIndex + i);
+    }
+  }
+
+  async function seekPageOnly(page) {
+    /** Fast path: show page text only — no TTS wait, so the UI stays responsive. */
+    if (!state.book) return;
+    page = Math.min(Math.max(1, Number(page) || 1), state.pageCount);
+    const token = ++state.pageLoadToken;
+    stopPlayback();
+    state.seekingPage = false;
+    const data = await loadPageView(page);
+    if (token !== state.pageLoadToken) return;
+    if (!data || data.empty || data.first_chunk == null) {
+      setStatus(els.playerStatus, `Page ${page} has no text to read.`, true);
+      return;
+    }
+    // Point progress at this page's first chunk without generating audio yet
+    state.chunkIndex = data.first_chunk;
+    updateProgressUI();
+    setStatus(els.playerStatus, "");
+    // Warm cache in background; do not block UI
+    prefetch(data.first_chunk);
+  }
+
+  async function playCurrentPage() {
+    if (!state.book || !state.audioReady) return;
+    const page = state.page || 1;
+    const data = await loadPageView(page);
+    if (!data || data.empty || data.first_chunk == null) {
+      setStatus(els.playerStatus, `Page ${page} has no text to read.`, true);
+      return;
+    }
+    await ensureAudio(data.first_chunk, { play: true, offset: 0 });
+  }
+
+  async function continueReading() {
+    if (!state.book) return;
+    const offset = state.book.progress?.offset_seconds || 0;
+    const index = state.book.progress?.chunk_index || 0;
+    await ensureAudio(index, { play: true, offset });
+  }
+
+  async function uploadFile(file) {
+    if (!file || state.uploading) return;
+    state.uploading = true;
+    enablePlayer(false);
+    showHome();
+    setStatus(els.uploadStatus, "Uploading and extracting text…");
+
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("language", els.language.value);
+    fd.append("voice", els.voice.value);
+    fd.append("speed", speedOptionValue(currentSpeed()));
+
+    try {
+      const data = await api("/api/books/upload", { method: "POST", body: fd });
+      if (data.book?.language === "vi" || data.book?.language === "en") {
+        els.language.value = data.book.language;
+        fillVoices(data.book.language, { preferDefault: true });
+        if (data.book.voice) {
+          els.voice.value = data.book.voice;
+        }
+      }
+
+      await loadBookData(data.book.id);
+
+      const firstEnd = readyWindowEnd(0);
+      setStatus(
+        els.uploadStatus,
+        `Preparing opening audio… (page 1 of ${state.pageCount})`
+      );
+      await prepareBookAudio({
+        start: 0,
+        stopAfter: firstEnd,
+        statusEl: els.uploadStatus,
+        label: "Preparing opening audio",
+      });
+
+      setStatus(
+        els.uploadStatus,
+        `Ready — “${data.book.title}”. Opening player…`
+      );
+      startBackgroundPrepare(firstEnd, 24);
+      showPlayer();
+      enablePlayer(true);
+      setStatus(els.playerStatus, "");
+      setStatus(els.uploadStatus, `Ready — “${data.book.title}”`);
+    } catch (err) {
+      enablePlayer(false);
+      setStatus(els.uploadStatus, err.message, true);
+    } finally {
+      state.uploading = false;
+      els.file.value = "";
+    }
+  }
+
+  // Events
+  els.language.addEventListener("change", () => {
+    const lang = els.language.value === "auto" ? null : els.language.value;
+    fillVoices(lang, { preferDefault: lang === "en" || lang === "vi" });
+  });
+
+  els.clearLibBtn.addEventListener("click", () =>
+    clearLibrary().catch((e) => setStatus(els.uploadStatus, e.message, true))
+  );
+
+  els.backBtn.addEventListener("click", () => {
+    stopPlayback();
+    showHome();
+    setStatus(els.uploadStatus, state.book ? `Library — “${state.book.title}” ready` : "");
+    refreshLibrary().catch(console.error);
+  });
+
+  els.continueBtn.addEventListener("click", () => {
+    if (!state.audioReady) return;
+    continueReading().catch((e) => setStatus(els.playerStatus, e.message, true));
+  });
+
+  els.playPageBtn.addEventListener("click", () => {
+    if (!state.audioReady) return;
+    if (state.playing && !els.audio.paused && !els.audio.ended) {
+      stopPlayback();
+      setStatus(els.playerStatus, "");
+      return;
+    }
+    playCurrentPage().catch((e) => setStatus(els.playerStatus, e.message, true));
+  });
+
+  els.pageSlider.addEventListener("input", () => {
+    state.seekingPage = true;
+    const page = Number(els.pageSlider.value);
+    els.pageLabel.textContent = `Page ${page}/${state.pageCount}`;
+  });
+  els.pageSlider.addEventListener("change", () => {
+    const page = Number(els.pageSlider.value);
+    seekPageOnly(page).catch((e) => setStatus(els.playerStatus, e.message, true));
+  });
+
+  els.audio.addEventListener("timeupdate", () => {
+    updateProgressUI();
+    scrollActiveChunkIntoView();
+    scheduleSave();
+  });
+
+  els.audio.addEventListener("pause", () => {
+    if (state.ignorePause || state.advancing) return;
+    if (els.audio.ended) return;
+    setPlayStopUi(false);
+    scheduleSave();
+  });
+
+  els.audio.addEventListener("ended", () => {
+    playNextChunk().catch((e) => {
+      setPlayStopUi(false);
+      setStatus(els.playerStatus, e.message, true);
+    });
+  });
+
+  ["voice", "speed"].forEach((id) => {
+    $(id).addEventListener("change", async () => {
+      if (!state.book) return;
+      await saveProgress();
+      // Speed/voice is baked into each MP3 by Edge TTS — new audio is made on next Play
+      setStatus(
+        els.playerStatus,
+        "Speed/voice saved. New audio generates when you press Play (normal)."
+      );
+      setStatus(els.uploadStatus, "Speed/voice updated — tap Play to rebuild audio.");
+    });
+  });
+
+  ["dragenter", "dragover"].forEach((evt) => {
+    els.drop.addEventListener(evt, (e) => {
+      e.preventDefault();
+      els.drop.classList.add("dragover");
+    });
+  });
+  ["dragleave", "drop"].forEach((evt) => {
+    els.drop.addEventListener(evt, (e) => {
+      e.preventDefault();
+      els.drop.classList.remove("dragover");
+    });
+  });
+  els.drop.addEventListener("drop", (e) => {
+    const file = e.dataTransfer?.files?.[0];
+    if (file) {
+      uploadFile(file).catch((err) => setStatus(els.uploadStatus, err.message, true));
+    }
+  });
+  els.file.addEventListener("change", () => {
+    const file = els.file.files?.[0];
+    if (file) {
+      uploadFile(file).catch((err) => setStatus(els.uploadStatus, err.message, true));
+    }
+  });
+
+  window.addEventListener("beforeunload", () => {
+    if (!state.book) return;
+    const payload = JSON.stringify({
+      chunk_index: state.chunkIndex,
+      offset_seconds: els.audio.currentTime || 0,
+      voice: els.voice.value,
+      speed: currentSpeed(),
+    });
+    navigator.sendBeacon?.(
+      `/api/books/${state.book.id}/progress`,
+      new Blob([payload], { type: "application/json" })
+    );
+  });
+
+  (async () => {
+    try {
+      showHome();
+      setSpeedControl(els.speed.value || "1.0");
+      await Promise.all([loadVersion(), loadVoices(), refreshLibrary()]);
+    } catch (err) {
+      setStatus(els.uploadStatus, err.message, true);
+    }
+  })();
+})();
