@@ -218,6 +218,22 @@ class ProgressStore:
                 conn.close()
         return self.get_book(book_id)
 
+    def set_processing_message(self, book_id: str, message: str) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE books
+                    SET error = ?, updated_at = datetime('now')
+                    WHERE id = ? AND status = 'processing'
+                    """,
+                    (message[:500], book_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
     def create_book(
         self,
         book_id: str,

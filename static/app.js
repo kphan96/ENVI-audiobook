@@ -882,23 +882,25 @@
 
   async function waitForBookReady(bookId, title) {
     const started = Date.now();
-    let delay = 1200;
-    while (Date.now() - started < 10 * 60 * 1000) {
-      const book = await api(`/api/books/${bookId}`);
-      const status = book.status || "ready";
-      if (status === "ready" && (book.chunk_count || 0) > 0) {
-        return book;
+    while (Date.now() - started < 15 * 60 * 1000) {
+      const result = await api(`/api/books/${bookId}/process`, {
+        method: "POST",
+      });
+      const status = result.status || result.book?.status || "processing";
+      if (status === "ready" && result.book) {
+        return result.book;
       }
       if (status === "error") {
-        throw new Error(book.error || "Text extraction failed");
+        throw new Error(result.message || result.book?.error || "Text extraction failed");
       }
+      const done = result.done_pages || 0;
+      const total = result.total_pages || "?";
       const secs = Math.round((Date.now() - started) / 1000);
       setStatus(
         els.uploadStatus,
-        `Extracting text from “${title || book.title || "book"}”… ${secs}s`
+        `Extracting “${title || result.book?.title || "book"}”… ${done}/${total} pages (${secs}s)`
       );
-      await sleep(delay);
-      delay = Math.min(4000, Math.round(delay * 1.25));
+      await sleep(150);
     }
     throw new Error("Timed out while extracting text. Try again, or use a smaller file.");
   }

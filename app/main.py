@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import shutil
 import uuid
 from pathlib import Path
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("envi-audiobook")
 
-from .pdf_extract import extract_document, pages_full_text
+from .pdf_extract import extract_document, extract_pdf_batch, pages_full_text
 from .progress import ProgressStore
 from .text_chunk import chunk_pages
 from .tts import synthesize_to_file
@@ -40,7 +41,8 @@ for d in (UPLOADS, AUDIO, STATIC):
 
 store = ProgressStore(DB_PATH)
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
+PROCESS_BATCH_PAGES = 10
 
 app = FastAPI(title="EN-VI Audiobook", version=APP_VERSION)
 
@@ -129,6 +131,7 @@ def _purge_book_files(book_id: str) -> None:
         shutil.rmtree(audio_dir, ignore_errors=True)
     for path in UPLOADS.glob(f"{book_id}.*"):
         path.unlink(missing_ok=True)
+    _extract_state_path(book_id).unlink(missing_ok=True)
 
 
 @app.get("/api/books")
@@ -193,49 +196,72 @@ def get_chunk(book_id: str, chunk_index: int) -> dict:
     return chunk
 
 
-def _process_uploaded_book(
+def _upload_path_for_book(book_id: str) -> Path | None:
+    matches = sorted(UPLOADS.glob(f"{book_id}.*"))
+    for path in matches:
+        if path.suffix.lower() == ".json":
+            continue
+        return path
+    return None
+
+
+def _extract_state_path(book_id: str) -> Path:
+    return UPLOADS / f"{book_id}.extract.json"
+
+
+def _load_extract_state(book_id: str) -> dict:
+    path = _extract_state_path(book_id)
+    if not path.exists():
+        return {
+            "next_page": 1,
+            "pages": [],
+            "total_pages": None,
+            "bilingual_mode": None,
+            "language_pref": "auto",
+            "voice": "",
+            "speed": 1.0,
+        }
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _save_extract_state(book_id: str, state: dict) -> None:
+    path = _extract_state_path(book_id)
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+
+def _finalize_from_pages(
     book_id: str,
-    dest: Path,
-    language: str,
+    pages: list[dict],
+    language_pref: str,
     voice: str,
     speed: float,
-) -> None:
-    """Extract/chunk offline so the HTTP upload can return before Render times out."""
-    try:
-        pages, _page_meta = extract_document(dest)
-        text = pages_full_text(pages)
-        if not text.strip():
-            raise ValueError("No extractable text found in this file")
+) -> dict:
+    text = pages_full_text(pages)
+    if not text.strip():
+        raise ValueError("No extractable text found in this file")
 
-        lang = language if language in {"en", "vi"} else detect_language_hint(text)
-        chosen_voice = (voice or "").strip()
-        # Keep the selected voice only when it matches the book language;
-        # otherwise switch to that language's default (fixes Auto → Vietnamese).
-        prefix = "vi-" if lang == "vi" else "en-"
-        if not chosen_voice.lower().startswith(prefix):
-            chosen_voice = DEFAULT_VOICE[lang]
-        chunks, page_count = chunk_pages(pages, language=lang)
-        if not chunks:
-            raise ValueError("Could not split text into readable chunks")
+    lang = language_pref if language_pref in {"en", "vi"} else detect_language_hint(text)
+    chosen_voice = (voice or "").strip()
+    prefix = "vi-" if lang == "vi" else "en-"
+    if not chosen_voice.lower().startswith(prefix):
+        chosen_voice = DEFAULT_VOICE[lang]
+    chunks, page_count = chunk_pages(pages, language=lang)
+    if not chunks:
+        raise ValueError("Could not split text into readable chunks")
 
-        store.finalize_book(
-            book_id=book_id,
-            language=lang,
-            voice=chosen_voice,
-            speed=_normalize_speed(speed),
-            chunks=[{"index": c.index, "text": c.text, "page": c.page} for c in chunks],
-            page_count=page_count,
-            pages=[{"page": p["page"], "text": p.get("text") or ""} for p in pages],
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("Failed processing book %s", book_id)
-        store.mark_book_error(book_id, str(exc) or exc.__class__.__name__)
-        dest.unlink(missing_ok=True)
+    return store.finalize_book(
+        book_id=book_id,
+        language=lang,
+        voice=chosen_voice,
+        speed=_normalize_speed(speed),
+        chunks=[{"index": c.index, "text": c.text, "page": c.page} for c in chunks],
+        page_count=page_count,
+        pages=[{"page": p["page"], "text": p.get("text") or ""} for p in pages],
+    )
 
 
 @app.post("/api/books/upload")
 async def upload_book(
-    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     language: str = Form("auto"),
     voice: str = Form(""),
@@ -294,19 +320,123 @@ async def upload_book(
         voice=chosen_voice,
         speed=norm_speed,
     )
-    background_tasks.add_task(
-        _process_uploaded_book,
+    _save_extract_state(
         book_id,
-        dest,
-        language,
-        voice,
-        norm_speed,
+        {
+            "next_page": 1,
+            "pages": [],
+            "total_pages": None,
+            "bilingual_mode": None,
+            "language_pref": language,
+            "voice": voice,
+            "speed": norm_speed,
+        },
     )
+    store.set_processing_message(book_id, "Queued for extraction")
     return {
-        "book": book,
+        "book": store.get_book(book_id),
         "status": "processing",
-        "message": "Upload received. Extracting text in the background…",
+        "message": "Upload received. Extracting text in small batches…",
     }
+
+
+@app.post("/api/books/{book_id}/process")
+def process_book(book_id: str, limit: int = PROCESS_BATCH_PAGES) -> dict:
+    """
+    Advance text extraction for a pending upload.
+    Call repeatedly until status is ready/error. Batched for Render timeouts.
+    """
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+    if book.get("status") == "ready" and int(book.get("chunk_count") or 0) > 0:
+        return {
+            "book": book,
+            "status": "ready",
+            "done": True,
+            "done_pages": int(book.get("page_count") or 0),
+            "total_pages": int(book.get("page_count") or 0),
+        }
+    if book.get("status") == "error":
+        return {
+            "book": book,
+            "status": "error",
+            "done": True,
+            "message": book.get("error") or "Processing failed",
+        }
+
+    dest = _upload_path_for_book(book_id)
+    if not dest or not dest.exists():
+        store.mark_book_error(book_id, "Uploaded file is missing on server")
+        raise HTTPException(400, "Uploaded file is missing on server")
+
+    state = _load_extract_state(book_id)
+    batch_limit = max(1, min(int(limit or PROCESS_BATCH_PAGES), 40))
+
+    try:
+        suffix = dest.suffix.lower()
+        if suffix == ".pdf":
+            batch = extract_pdf_batch(
+                dest,
+                start_page=int(state.get("next_page") or 1),
+                limit=batch_limit,
+                bilingual_mode=state.get("bilingual_mode"),
+            )
+            state["pages"].extend(batch["pages"])
+            state["total_pages"] = batch["total_pages"]
+            state["bilingual_mode"] = batch["bilingual_mode"]
+            state["next_page"] = batch["next_page"] or (batch["total_pages"] + 1)
+            done_pages = len(state["pages"])
+            total_pages = int(batch["total_pages"] or done_pages)
+            store.set_processing_message(
+                book_id, f"Extracted {done_pages}/{total_pages} pages"
+            )
+            if not batch["done"]:
+                _save_extract_state(book_id, state)
+                return {
+                    "book": store.get_book(book_id),
+                    "status": "processing",
+                    "done": False,
+                    "done_pages": done_pages,
+                    "total_pages": total_pages,
+                    "message": f"Extracted {done_pages}/{total_pages} pages",
+                }
+            pages = state["pages"]
+        else:
+            # TXT/DOCX are usually small enough for one shot.
+            store.set_processing_message(book_id, "Extracting document…")
+            pages, _meta = extract_document(dest)
+            done_pages = len(pages)
+            total_pages = done_pages
+
+        ready = _finalize_from_pages(
+            book_id,
+            pages,
+            language_pref=str(state.get("language_pref") or "auto"),
+            voice=str(state.get("voice") or ""),
+            speed=float(state.get("speed") or 1.0),
+        )
+        _extract_state_path(book_id).unlink(missing_ok=True)
+        return {
+            "book": ready,
+            "status": "ready",
+            "done": True,
+            "done_pages": done_pages,
+            "total_pages": total_pages,
+            "message": "Extraction complete",
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Failed processing book %s", book_id)
+        store.mark_book_error(book_id, str(exc) or exc.__class__.__name__)
+        _extract_state_path(book_id).unlink(missing_ok=True)
+        return {
+            "book": store.get_book(book_id),
+            "status": "error",
+            "done": True,
+            "message": str(exc) or exc.__class__.__name__,
+        }
 
 
 @app.get("/api/books/{book_id}/pages")

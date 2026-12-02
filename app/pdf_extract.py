@@ -52,6 +52,103 @@ def _extract_layout(page) -> str:
         return ""
 
 
+def _page_entry(
+    page,
+    page_no: int,
+    *,
+    bilingual_mode: bool | None,
+) -> tuple[dict, dict, bool | None]:
+    """Extract one PDF page. Returns (entry, meta, updated_bilingual_mode)."""
+    image_count = 0 if bilingual_mode is True else _count_page_images(page)
+    use_layout = bilingual_mode is not False and (
+        bilingual_mode is True or page_no <= _BILINGUAL_PROBE_PAGES
+    )
+
+    raw = ""
+    layout = ""
+    bilingual = None
+    if use_layout:
+        layout = _extract_layout(page)
+        bilingual = extract_bilingual_columns(layout) if layout else None
+        if bilingual:
+            bilingual_mode = True
+        elif bilingual_mode is None and page_no >= _BILINGUAL_PROBE_PAGES:
+            bilingual_mode = False
+        if not bilingual:
+            raw = _extract_default(page) or layout
+    else:
+        raw = _extract_default(page)
+
+    text = clean_pdf_text(raw if raw else layout)
+    entry: dict = {
+        "page": page_no,
+        "text": text,
+        "image_count": image_count,
+        "bilingual": bool(bilingual),
+    }
+
+    if bilingual:
+        speech_en = clean_pdf_text(
+            bilingual["en"], for_speech=True, bilingual_column=True
+        )
+        speech_vi = clean_pdf_text(
+            bilingual["vi"], for_speech=True, bilingual_column=True
+        )
+        entry["speech_en"] = speech_en
+        entry["speech_vi"] = speech_vi
+        entry["speech_text"] = speech_en or speech_vi
+        if not text:
+            entry["text"] = clean_pdf_text(f"{bilingual['en']}\n{bilingual['vi']}")
+    else:
+        entry["speech_text"] = clean_pdf_text(raw or layout, for_speech=True)
+
+    preview = " ".join((entry["text"] or "").split())[:120]
+    meta = {
+        "page": page_no,
+        "chars": len(entry["text"] or ""),
+        "preview": preview,
+        "image_count": image_count,
+        "bilingual": bool(bilingual),
+    }
+    return entry, meta, bilingual_mode
+
+
+def extract_pdf_batch(
+    path: Path,
+    start_page: int = 1,
+    limit: int = 12,
+    bilingual_mode: bool | None = None,
+) -> dict:
+    """
+    Extract a slice of PDF pages for timeout-safe cloud processing.
+    start_page is 1-based. Returns pages/meta plus continuation state.
+    """
+    reader = PdfReader(str(path))
+    total = len(reader.pages)
+    start_idx = max(0, int(start_page) - 1)
+    end_idx = min(total, start_idx + max(1, int(limit)))
+    pages: list[dict] = []
+    meta: list[dict] = []
+    mode = bilingual_mode
+
+    for i in range(start_idx, end_idx):
+        entry, page_meta, mode = _page_entry(
+            reader.pages[i], i + 1, bilingual_mode=mode
+        )
+        pages.append(entry)
+        meta.append(page_meta)
+
+    next_page = end_idx + 1
+    return {
+        "pages": pages,
+        "meta": meta,
+        "total_pages": total,
+        "next_page": next_page if end_idx < total else None,
+        "done": end_idx >= total,
+        "bilingual_mode": mode,
+    }
+
+
 def extract_text_from_pdf(path: Path) -> tuple[list[dict], list[dict]]:
     """
     Returns (pages, meta).
@@ -61,73 +158,8 @@ def extract_text_from_pdf(path: Path) -> tuple[list[dict], list[dict]]:
     Layout extraction is expensive; only use it while probing / once bilingual
     pages are confirmed. Non-bilingual books skip layout after the probe window.
     """
-    reader = PdfReader(str(path))
-    pages: list[dict] = []
-    meta: list[dict] = []
-    # None = still probing, True = bilingual book, False = skip layout
-    bilingual_mode: bool | None = None
-
-    for i, page in enumerate(reader.pages):
-        page_no = i + 1
-        # Image counting walks XObjects; skip on large books for Render CPU limits.
-        image_count = 0 if bilingual_mode is True else _count_page_images(page)
-        use_layout = bilingual_mode is not False and (
-            bilingual_mode is True or i < _BILINGUAL_PROBE_PAGES
-        )
-
-        raw = ""
-        layout = ""
-        if use_layout:
-            layout = _extract_layout(page)
-            bilingual = extract_bilingual_columns(layout) if layout else None
-            if bilingual:
-                bilingual_mode = True
-            elif bilingual_mode is None and i + 1 >= _BILINGUAL_PROBE_PAGES:
-                bilingual_mode = False
-            if not bilingual:
-                raw = _extract_default(page) or layout
-        else:
-            bilingual = None
-            raw = _extract_default(page)
-
-        text = clean_pdf_text(raw if raw else layout)
-        entry: dict = {
-            "page": page_no,
-            "text": text,
-            "image_count": image_count,
-            "bilingual": bool(bilingual),
-        }
-
-        if bilingual:
-            speech_en = clean_pdf_text(
-                bilingual["en"], for_speech=True, bilingual_column=True
-            )
-            speech_vi = clean_pdf_text(
-                bilingual["vi"], for_speech=True, bilingual_column=True
-            )
-            entry["speech_en"] = speech_en
-            entry["speech_vi"] = speech_vi
-            entry["speech_text"] = speech_en or speech_vi
-            if not text:
-                entry["text"] = clean_pdf_text(
-                    f"{bilingual['en']}\n{bilingual['vi']}"
-                )
-        else:
-            entry["speech_text"] = clean_pdf_text(raw or layout, for_speech=True)
-
-        pages.append(entry)
-        preview = " ".join((entry["text"] or "").split())[:120]
-        meta.append(
-            {
-                "page": page_no,
-                "chars": len(entry["text"] or ""),
-                "preview": preview,
-                "image_count": image_count,
-                "bilingual": bool(bilingual),
-            }
-        )
-
-    return pages, meta
+    batch = extract_pdf_batch(path, start_page=1, limit=10_000_000, bilingual_mode=None)
+    return batch["pages"], batch["meta"]
 
 
 def extract_text_from_txt(path: Path) -> tuple[list[dict], list[dict]]:
