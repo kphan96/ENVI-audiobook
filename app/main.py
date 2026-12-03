@@ -41,7 +41,7 @@ for d in (UPLOADS, AUDIO, STATIC):
 
 store = ProgressStore(DB_PATH)
 
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 PROCESS_BATCH_PAGES = 10
 
 app = FastAPI(title="EN-VI Audiobook", version=APP_VERSION)
@@ -115,10 +115,10 @@ def _book_audio_dir(book_id: str, voice: str, speed: float) -> Path:
 
 
 def _audio_path(book_id: str, chunk_index: int, voice: str, speed: float) -> Path:
-    # v3 = bilingual column speech (invalidates older interleaved caches)
+    # v4 = cross-page sentence carry (no false period at page wraps)
     return (
         _book_audio_dir(book_id, voice, _normalize_speed(speed))
-        / f"chunk_{chunk_index:05d}_v3.mp3"
+        / f"chunk_{chunk_index:05d}_v4.mp3"
     )
 
 

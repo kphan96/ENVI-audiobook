@@ -126,7 +126,8 @@ def as_spoken_sentence(text: str) -> str:
     return text + "."
 
 
-def _sentences_from_text(text: str) -> list[str]:
+def _sentence_parts(text: str) -> list[str]:
+    """Split into sentence-like parts without appending terminal periods."""
     text = ensure_readable_punctuation(normalize_text(text))
     if not text:
         return []
@@ -137,14 +138,18 @@ def _sentences_from_text(text: str) -> list[str]:
             # Keep TOC / short headings as one spoken unit (don't split on
             # internal dots that may remain after cleanup)
             if re.search(r"\b\d{1,4}$", line) and len(line) < 140:
-                sentences.append(as_spoken_sentence(line))
+                sentences.append(line)
                 continue
             parts = _SENTENCE_SPLIT.split(line)
             for part in parts:
                 part = part.strip()
                 if part:
-                    sentences.append(as_spoken_sentence(part))
+                    sentences.append(part)
     return sentences
+
+
+def _sentences_from_text(text: str) -> list[str]:
+    return [as_spoken_sentence(part) for part in _sentence_parts(text)]
 
 
 def _pack_sentences(sentences: list[str], *, max_chars: int) -> list[str]:
@@ -238,18 +243,21 @@ def chunk_pages(
     language: str = "en",
 ) -> tuple[list[Chunk], int]:
     """
-    Chunk each document page separately and tag chunks with page numbers.
+    Chunk document pages and tag chunks with page numbers.
     Returns (chunks with global indexes, page_count).
 
     For bilingual EN|VI side-by-side pages, speaks only the column matching
     `language` (`en` or `vi`).
+
+    Incomplete sentences at a page break are carried into the next page so TTS
+    does not insert a false full-stop pause mid-thought.
 
     Empty pages, TOC, headers/footers, captions, tables, diagrams/charts,
     and image-only scraps are kept out of audio so playback skips them.
     """
     from .pdf_clean import speech_text_from_page
 
-    result: list[Chunk] = []
+    bodies: list[tuple[int, str]] = []
     page_count = 0
     for entry in pages:
         page_no = int(entry.get("page") or (page_count + 1))
@@ -260,10 +268,45 @@ def chunk_pages(
             image_count=int(entry.get("image_count") or 0),
             bilingual_column=bilingual_col,
         )
-        if not body:
+        bodies.append((page_no, body or ""))
+
+    result: list[Chunk] = []
+    carry = ""
+    carry_origin: int | None = None
+    last_speech_page = 1
+    for i, (page_no, body) in enumerate(bodies):
+        if not body and not carry:
             continue
-        for piece in _pack_sentences(_sentences_from_text(body), max_chars=max_chars):
-            result.append(Chunk(index=len(result), text=piece, page=page_no))
+        used_carry = bool(carry)
+        origin = carry_origin if used_carry and carry_origin is not None else page_no
+        text = f"{carry} {body}".strip() if carry else body
+        carry = ""
+        carry_origin = None
+        if not text:
+            continue
+        last_speech_page = page_no
+        parts = _sentence_parts(text)
+        has_more = any(b for _, b in bodies[i + 1 :] if b)
+        # Mid-sentence page wrap → continue on the next page instead of
+        # sealing with a period (which creates an audible break).
+        if has_more and parts and not _ends_with_sentence_punct(parts[-1]):
+            carry = parts.pop()
+            carry_origin = page_no
+        sealed = [as_spoken_sentence(part) for part in parts]
+        pieces = _pack_sentences(sealed, max_chars=max_chars)
+        for j, piece in enumerate(pieces):
+            # Keep the continued sentence tagged to the page it began on so
+            # Play-from-page still finds audio for that page.
+            tag = origin if (used_carry and j == 0) else page_no
+            result.append(Chunk(index=len(result), text=piece, page=tag))
+
+    if carry:
+        tag = carry_origin or last_speech_page
+        for piece in _pack_sentences(
+            [as_spoken_sentence(carry)], max_chars=max_chars
+        ):
+            result.append(Chunk(index=len(result), text=piece, page=tag))
+
     if page_count == 0:
         page_count = 1
     return result, page_count

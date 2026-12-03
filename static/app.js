@@ -46,6 +46,8 @@
     uploading: false,
     openingBook: false,
     pageLoadToken: 0,
+    primedNext: null, // { index, url }
+    primingNext: false,
   };
 
   const SPEED_OPTIONS = ["0.75", "0.9", "1.0", "1.1", "1.25", "1.5"];
@@ -197,6 +199,7 @@
     state.page = 1;
     state.pages = [];
     state.pageChunks = [];
+    revokePrimedNext();
     els.nowReading.textContent = "No book loaded yet.";
     els.pageLabel.textContent = "Page 0/0";
     els.bookTitle.textContent = "—";
@@ -700,62 +703,112 @@
     });
   }
 
-  async function ensureAudio(index, { play = false, offset = 0 } = {}) {
-    if (!state.book) return;
-    const preferredVoice = els.voice.value;
-    const speed = currentSpeed();
-    setSpeedControl(speed);
-
-    const genPromise = api(`/api/books/${state.book.id}/chunks/${index}/audio`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ voice: preferredVoice, speed }),
-    });
-    const prepareTimer = setTimeout(() => {
-      setStatus(els.playerStatus, "Preparing audio…");
-    }, 350);
-    let generated;
-    try {
-      generated = await genPromise;
-    } finally {
-      clearTimeout(prepareTimer);
+  function revokePrimedNext() {
+    if (state.primedNext?.objectUrl) {
+      URL.revokeObjectURL(state.primedNext.objectUrl);
     }
+    state.primedNext = null;
+    state.primingNext = false;
+  }
 
-    const voice = generated?.voice || preferredVoice;
-    const baseUrl =
-      generated?.url ||
-      `/api/books/${state.book.id}/chunks/${index}/audio?voice=${encodeURIComponent(
-        voice
-      )}&speed=${encodeURIComponent(speed)}`;
-    const url = generated?.cached
-      ? baseUrl
-      : `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}t=${Date.now()}`;
-
-    state.chunkIndex = index;
-    const chunkMeta = await api(`/api/books/${state.book.id}/chunks/${index}`);
-    const page = chunkMeta.page || state.page || 1;
-    // Always refresh page view so the next paragraph highlight advances
-    await loadPageView(page, { activeChunk: index });
-
-    state.ignorePause = true;
-    els.audio.src = url;
-    await new Promise((resolve, reject) => {
+  function waitAudioCanPlay(audioEl) {
+    if (audioEl.readyState >= 3 /* HAVE_FUTURE_DATA */) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
       const onReady = () => {
         cleanup();
         resolve();
       };
       const onErr = () => {
         cleanup();
-        reject(new Error(`Audio failed to load`));
+        reject(new Error("Audio failed to load"));
       };
       const cleanup = () => {
-        els.audio.removeEventListener("canplay", onReady);
-        els.audio.removeEventListener("error", onErr);
+        audioEl.removeEventListener("canplay", onReady);
+        audioEl.removeEventListener("error", onErr);
       };
-      els.audio.addEventListener("canplay", onReady);
-      els.audio.addEventListener("error", onErr);
-      els.audio.load();
+      audioEl.addEventListener("canplay", onReady);
+      audioEl.addEventListener("error", onErr);
     });
+  }
+
+  async function resolveChunkAudioUrl(index, { forceBust = false } = {}) {
+    const preferredVoice = els.voice.value;
+    const speed = currentSpeed();
+    const generated = await api(`/api/books/${state.book.id}/chunks/${index}/audio`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ voice: preferredVoice, speed }),
+    });
+    const voice = generated?.voice || preferredVoice;
+    const baseUrl =
+      generated?.url ||
+      `/api/books/${state.book.id}/chunks/${index}/audio?voice=${encodeURIComponent(
+        voice
+      )}&speed=${encodeURIComponent(speed)}`;
+    if (generated?.cached && !forceBust) return baseUrl;
+    return `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}t=${Date.now()}`;
+  }
+
+  async function primeNextChunk(index) {
+    if (!state.book || index < 0 || index >= state.chunkCount) return;
+    if (state.primedNext?.index === index && state.primedNext.url) return;
+    if (state.primingNext) return;
+    state.primingNext = true;
+    try {
+      await prefetch(index);
+      const url = await resolveChunkAudioUrl(index);
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`Prime fetch failed (${res.status})`);
+      const blob = await res.blob();
+      if (state.primedNext?.objectUrl) {
+        URL.revokeObjectURL(state.primedNext.objectUrl);
+      }
+      const objectUrl = URL.createObjectURL(blob);
+      state.primedNext = { index, url, objectUrl };
+    } catch (_) {
+      /* best-effort priming */
+    } finally {
+      state.primingNext = false;
+    }
+  }
+
+  async function ensureAudio(index, { play = false, offset = 0 } = {}) {
+    if (!state.book) return;
+    setSpeedControl(currentSpeed());
+
+    const prepareTimer = setTimeout(() => {
+      setStatus(els.playerStatus, "Preparing audio…");
+    }, 350);
+
+    const primed =
+      state.primedNext?.index === index && state.primedNext.objectUrl
+        ? state.primedNext
+        : null;
+
+    let url;
+    try {
+      url = primed?.objectUrl || (await resolveChunkAudioUrl(index));
+    } finally {
+      clearTimeout(prepareTimer);
+    }
+
+    state.chunkIndex = index;
+    state.ignorePause = true;
+    // Start audio buffering immediately; refresh page text in parallel.
+    els.audio.src = url;
+    els.audio.load();
+    const canPlay = waitAudioCanPlay(els.audio);
+
+    const viewPromise = api(`/api/books/${state.book.id}/chunks/${index}`)
+      .then((chunkMeta) => {
+        const page = chunkMeta.page || state.page || 1;
+        return loadPageView(page, { activeChunk: index });
+      })
+      .catch((err) => console.warn("Page view update failed", err));
+
+    await canPlay;
 
     if (offset > 0 && Number.isFinite(offset)) {
       try {
@@ -786,7 +839,18 @@
       setStatus(els.playerStatus, `Page ${state.page} ready`);
     }
 
+    if (primed?.index === index) {
+      state.primedNext = null;
+    }
+    viewPromise.finally(() => {
+      /* page label may update slightly after audio starts */
+      if (play) {
+        setStatus(els.playerStatus, `Playing page ${state.page} of ${state.pageCount}`);
+      }
+    });
+
     prefetchAhead(index + 1, 4);
+    primeNextChunk(index + 1);
     scheduleSave();
   }
 
@@ -805,6 +869,7 @@
           console.warn(`Chunk ${next} failed, trying next`, err);
           setStatus(els.playerStatus, `Section ${next + 1} failed, continuing…`, true);
           next += 1;
+          revokePrimedNext();
         }
       }
       setStatus(els.playerStatus, "Finished the book.");
@@ -1032,6 +1097,17 @@
     updateProgressUI();
     scrollActiveChunkIntoView();
     scheduleSave();
+    const dur = els.audio.duration;
+    const t = els.audio.currentTime;
+    if (
+      state.playing &&
+      Number.isFinite(dur) &&
+      dur > 0 &&
+      dur - t < 1.25 &&
+      state.chunkIndex + 1 < state.chunkCount
+    ) {
+      primeNextChunk(state.chunkIndex + 1);
+    }
   });
 
   els.audio.addEventListener("pause", () => {
