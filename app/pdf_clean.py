@@ -4,6 +4,28 @@ from __future__ import annotations
 
 import re
 
+# Some Vietnamese PDFs (Word → PDF with a WinAnsi Cambria subset) draw
+# ÀÁÂ / àáâã using punctuation code points. Display looks fine; extraction
+# returns [, \, ], {, |, }, ~. Remap only when Vietnamese + this pattern appear.
+_WINANSI_VI_GLYPH_MAP = str.maketrans(
+    {
+        "[": "À",
+        "\\": "Á",
+        "]": "Â",
+        "{": "à",
+        "|": "á",
+        "}": "â",
+        "~": "ã",
+    }
+)
+_VI_MARKERS = re.compile(
+    r"[ăâêôơưđĂÂÊÔƠƯĐáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ]",
+    re.IGNORECASE,
+)
+_WINANSI_VI_MOJIBAKE = re.compile(
+    r"[A-Za-zĂÂÊÔƠƯĐăâêôơưđ][\[\\\]{|}~]|[\[\\\]{|}~][A-Za-zĂÂÊÔƠƯĐăâêôơưđ]"
+)
+
 # Running footer like: "4.of.119.| unity .com© 2022 Unity Technologies"
 _FOOTER_DOTTED = re.compile(
     r"(?im)^\s*\d+\.of\.\d+\.\|\s*unity\s*\.?\s*com©?[^\n]*$"
@@ -120,6 +142,19 @@ def _drop_comparison_table_blocks(lines: list[str]) -> list[str]:
     return out
 
 
+def fix_winansi_vietnamese_glyphs(text: str) -> str:
+    """
+    Repair Vietnamese letters stored as WinAnsi punctuation code points.
+
+    Example: H[NH → HÀNH, c|c → các, l{ → là, đ}y → đây, v~ → vã.
+    """
+    if not text or not _VI_MARKERS.search(text):
+        return text
+    if not _WINANSI_VI_MOJIBAKE.search(text):
+        return text
+    return text.translate(_WINANSI_VI_GLYPH_MAP)
+
+
 def clean_pdf_text(
     raw: str,
     *,
@@ -135,6 +170,7 @@ def clean_pdf_text(
     if not raw:
         return ""
     text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    text = fix_winansi_vietnamese_glyphs(text)
     text = _FOOTER_DOTTED.sub("", text)
     text = _FOOTER_SPACED.sub("", text)
     text = _TOC_LEADERS.sub(" ", text)
@@ -261,7 +297,8 @@ def is_table_or_data_line(line: str) -> bool:
     s = line.strip()
     if not s:
         return False
-    if s.count("|") >= 2:
+    # Table pipes sit on boundaries/spaces — not glued inside words (PDF mojibake).
+    if len(re.findall(r"(?:^|\s)\|(?:\s|$)", s)) >= 2:
         return True
     if "\t" in s and len(s.split("\t")) >= 3:
         return True
