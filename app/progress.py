@@ -416,6 +416,22 @@ class ProgressStore:
             finally:
                 conn.close()
 
+    def get_all_pages(self, book_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT page, text FROM pages
+                    WHERE book_id = ?
+                    ORDER BY page
+                    """,
+                    (book_id,),
+                ).fetchall()
+                return [{"page": int(r["page"]), "text": r["text"] or ""} for r in rows]
+            finally:
+                conn.close()
+
     def first_chunk_for_page(self, book_id: str, page: int) -> int | None:
         with self._lock:
             conn = self._connect()

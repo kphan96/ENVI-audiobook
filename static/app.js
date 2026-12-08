@@ -56,11 +56,79 @@
   };
 
   const SPEED_OPTIONS = ["0.75", "0.9", "1.0", "1.1", "1.25", "1.5"];
+  const localStore = window.EnviLocalStore || null;
 
   function setStatus(el, msg, isError = false) {
     if (!el) return;
     el.textContent = msg || "";
     el.classList.toggle("error", !!isError);
+  }
+
+  async function persistBookToLocal(bookId, fileBlob = null) {
+    if (!localStore || !bookId) return;
+    try {
+      const exported = await api(`/api/books/${bookId}/export`);
+      const book = exported.book || {};
+      const existing = await localStore.getLocalBook(bookId);
+      const record = {
+        id: bookId,
+        title: book.title,
+        sourceName: book.source_name,
+        language: book.language,
+        voice: book.voice,
+        speed: book.speed,
+        pageCount: book.page_count || 1,
+        chunkCount: book.chunk_count || (exported.chunks || []).length,
+        chunks: exported.chunks || [],
+        pages: exported.pages || [],
+        progress: exported.progress || book.progress || {
+          chunk_index: 0,
+          offset_seconds: 0,
+          voice: book.voice,
+          speed: book.speed,
+        },
+        fileBlob: fileBlob || existing?.fileBlob || null,
+        fileName: fileBlob?.name || existing?.fileName || book.source_name,
+        fileType: fileBlob?.type || existing?.fileType || "",
+        updatedAt: new Date().toISOString(),
+      };
+      await localStore.saveLocalBook(record);
+    } catch (err) {
+      console.warn("Local book save failed", err);
+    }
+  }
+
+  async function ensureBookOnServer(bookId) {
+    try {
+      return await api(`/api/books/${bookId}`);
+    } catch (err) {
+      if (!localStore) throw err;
+      const local = await localStore.getLocalBook(bookId);
+      if (!local?.chunks?.length) throw err;
+      setStatus(els.uploadStatus, `Restoring “${local.title}” to server…`);
+      const imported = await api("/api/books/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: local.id,
+          title: local.title,
+          source_name: local.sourceName || local.fileName || "local-book",
+          language: local.language || "en",
+          voice: local.voice,
+          speed: local.speed ?? 1,
+          page_count: local.pageCount || 1,
+          chunks: local.chunks,
+          pages: local.pages || [],
+          progress: local.progress || {
+            chunk_index: 0,
+            offset_seconds: 0,
+            voice: local.voice,
+            speed: local.speed ?? 1,
+          },
+        }),
+      });
+      return imported.book;
+    }
   }
 
   function abortPrepare(clearStatus = false) {
@@ -249,9 +317,10 @@
           : status === "processing"
             ? " · please wait"
             : "";
+      const where = b.localOnly ? " · saved on this device" : "";
       info.innerHTML = `<strong>${escapeHtml(b.title)}</strong><div class="meta">${escapeHtml(
         (b.language || "").toUpperCase()
-      )} · ${pageHint}${statusHint}</div>`;
+      )} · ${pageHint}${statusHint}${where}</div>`;
 
       const actions = document.createElement("div");
       actions.className = "lib-actions";
@@ -290,25 +359,85 @@
 
   async function deleteBook(bookId, title) {
     if (!confirm(`Delete “${title}” from the library?\n\nThis cannot be undone.`)) return;
-    await api(`/api/books/${bookId}`, { method: "DELETE" });
+    try {
+      await api(`/api/books/${bookId}`, { method: "DELETE" });
+    } catch (_) {
+      /* server may already have lost the book */
+    }
+    if (localStore) {
+      try {
+        await localStore.deleteLocalBook(bookId);
+      } catch (_) {
+        /* ignore */
+      }
+    }
     if (state.book?.id === bookId) resetPlayer();
     setStatus(els.uploadStatus, `Deleted “${title}”.`);
     await refreshLibrary();
   }
 
   async function clearLibrary() {
-    if (!confirm("Clear the entire library?\n\nThis removes all books, progress, and cached audio.")) {
+    if (
+      !confirm(
+        "Clear the entire library?\n\nThis removes books from the server and from this browser."
+      )
+    ) {
       return;
     }
-    const data = await api("/api/books", { method: "DELETE" });
+    let deleted = 0;
+    try {
+      const data = await api("/api/books", { method: "DELETE" });
+      deleted = data.deleted || 0;
+    } catch (_) {
+      /* ignore server clear failures */
+    }
+    if (localStore) {
+      const localBooks = await localStore.listLocalBooks();
+      deleted = Math.max(deleted, localBooks.length);
+      await localStore.clearLocalBooks();
+    }
     resetPlayer();
-    setStatus(els.uploadStatus, `Library cleared (${data.deleted || 0} book(s) removed).`);
+    setStatus(els.uploadStatus, `Library cleared (${deleted} book(s) removed).`);
     await refreshLibrary();
   }
 
   async function refreshLibrary() {
-    const data = await api("/api/books");
-    renderLibrary(data.books || []);
+    let localBooks = [];
+    if (localStore) {
+      try {
+        localBooks = await localStore.listLocalBooks();
+      } catch (err) {
+        console.warn("Local library read failed", err);
+      }
+    }
+    let serverBooks = [];
+    try {
+      const data = await api("/api/books");
+      serverBooks = data.books || [];
+    } catch (err) {
+      console.warn("Server library read failed", err);
+    }
+    const byId = new Map();
+    for (const b of localBooks) {
+      byId.set(b.id, { ...b, localOnly: true });
+    }
+    for (const b of serverBooks) {
+      const prev = byId.get(b.id);
+      byId.set(b.id, {
+        ...b,
+        localOnly: false,
+        // Prefer newer progress from local if present
+        progress: prev?.progress?.updated_at && !b.progress?.updated_at
+          ? prev.progress
+          : b.progress || prev?.progress,
+      });
+    }
+    const merged = [...byId.values()].sort((a, b) =>
+      String(b.updated_at || b.progress?.updated_at || "").localeCompare(
+        String(a.updated_at || a.progress?.updated_at || "")
+      )
+    );
+    renderLibrary(merged);
   }
 
   function setupPageControls(pageCount, page) {
@@ -619,7 +748,7 @@
     showHome();
     setStatus(els.uploadStatus, "Opening book…");
     try {
-      let book = await api(`/api/books/${bookId}`);
+      let book = await ensureBookOnServer(bookId);
       if ((book.status || "ready") === "processing") {
         setStatus(els.uploadStatus, `Extracting “${book.title}”…`);
         book = await waitForBookReady(bookId, book.title);
@@ -631,6 +760,7 @@
         throw new Error("No text was extracted from this book.");
       }
       book = await loadBookData(bookId);
+      persistBookToLocal(bookId).catch(() => {});
       showPlayer();
       enablePlayer(true);
       state.pageAudioReady = false;
@@ -657,24 +787,31 @@
 
   async function saveProgress() {
     if (!state.book) return;
+    const payload = {
+      chunk_index: state.chunkIndex,
+      offset_seconds: els.audio.currentTime || 0,
+      voice: els.voice.value,
+      speed: currentSpeed(),
+      page: state.page,
+    };
     try {
       await api(`/api/books/${state.book.id}/progress`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chunk_index: state.chunkIndex,
-          offset_seconds: els.audio.currentTime || 0,
-          voice: els.voice.value,
-          speed: currentSpeed(),
-        }),
+        body: JSON.stringify(payload),
       });
       if (state.book.progress) {
-        state.book.progress.chunk_index = state.chunkIndex;
-        state.book.progress.offset_seconds = els.audio.currentTime || 0;
-        state.book.progress.page = state.page;
+        state.book.progress.chunk_index = payload.chunk_index;
+        state.book.progress.offset_seconds = payload.offset_seconds;
+        state.book.progress.page = payload.page;
+        state.book.progress.voice = payload.voice;
+        state.book.progress.speed = payload.speed;
       }
     } catch (err) {
       console.warn("Progress save failed", err);
+    }
+    if (localStore) {
+      localStore.updateLocalProgress(state.book.id, payload).catch(() => {});
     }
   }
 
@@ -1170,6 +1307,9 @@
         }
       }
 
+      // Keep a copy in this browser (survives Render disk wipes / restarts).
+      await persistBookToLocal(bookId, file);
+
       await loadBookData(readyBook.id);
       await refreshLibrary();
       showPlayer();
@@ -1184,7 +1324,10 @@
         const ready = await preparePageAudio(state.page);
         if (ready) {
           startBackgroundPrepare(readyWindowEnd(state.chunkIndex), 24);
-          setStatus(els.uploadStatus, `Ready — “${readyBook.title}”`);
+          setStatus(
+            els.uploadStatus,
+            `Ready — “${readyBook.title}” (saved on this device)`
+          );
         } else {
           setStatus(
             els.uploadStatus,

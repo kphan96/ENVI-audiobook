@@ -41,7 +41,7 @@ for d in (UPLOADS, AUDIO, STATIC):
 
 store = ProgressStore(DB_PATH)
 
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 PROCESS_BATCH_PAGES = 10
 
 app = FastAPI(title="EN-VI Audiobook", version=APP_VERSION)
@@ -66,6 +66,39 @@ class PrepareRequest(BaseModel):
     start: int = Field(default=0, ge=0)
     limit: int = Field(default=8, ge=1, le=40)
     force: bool = False
+
+
+class ImportChunk(BaseModel):
+    index: int = Field(ge=0)
+    text: str
+    page: int | None = None
+
+
+class ImportPage(BaseModel):
+    page: int = Field(ge=1)
+    text: str = ""
+
+
+class ImportProgress(BaseModel):
+    chunk_index: int = Field(default=0, ge=0)
+    offset_seconds: float = Field(default=0, ge=0)
+    voice: str | None = None
+    speed: float | None = Field(default=None, gt=0.4, lt=2.5)
+
+
+class ImportBookRequest(BaseModel):
+    """Restore a book previously saved in the browser (IndexedDB)."""
+
+    id: str | None = None
+    title: str
+    source_name: str
+    language: str = "en"
+    voice: str
+    speed: float = 1.0
+    page_count: int = Field(default=1, ge=1)
+    chunks: list[ImportChunk]
+    pages: list[ImportPage] = Field(default_factory=list)
+    progress: ImportProgress | None = None
 
 
 def _safe_title(name: str) -> str:
@@ -149,6 +182,94 @@ def _purge_book_files(book_id: str) -> None:
 def list_books() -> dict:
     books = store.list_books()
     return {"books": books}
+
+
+@app.get("/api/books/{book_id}/export")
+def export_book(book_id: str) -> dict:
+    """Full book payload for browser-side IndexedDB backup."""
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+    if (book.get("status") or "ready") != "ready":
+        raise HTTPException(409, "Book is not ready to export yet")
+    chunks = store.get_chunks(book_id)
+    pages = store.get_all_pages(book_id)
+    return {
+        "book": book,
+        "chunks": chunks,
+        "pages": pages,
+        "progress": book.get("progress") or {},
+    }
+
+
+@app.post("/api/books/import")
+def import_book(body: ImportBookRequest) -> dict:
+    """
+    Restore extracted book text/chunks from the browser without re-uploading
+    or re-extracting the PDF (used after Render ephemeral disk wipes).
+    """
+    if not body.chunks:
+        raise HTTPException(400, "Import requires at least one chunk")
+    lang = body.language if body.language in {"en", "vi"} else "en"
+    voice = (body.voice or "").strip() or DEFAULT_VOICE[lang]
+    speed = _normalize_speed(body.speed)
+    book_id = (body.id or "").strip() or f"local-{uuid.uuid4().hex[:12]}"
+    # Keep IDs filesystem-safe
+    book_id = re.sub(r"[^A-Za-z0-9_-]", "-", book_id)[:80]
+
+    store.create_pending_book(
+        book_id=book_id,
+        title=(body.title or "Untitled").strip() or "Untitled",
+        source_name=(body.source_name or "local-import").strip() or "local-import",
+        language=lang,
+        voice=voice,
+        speed=speed,
+    )
+    chunks = [
+        {
+            "index": int(c.index),
+            "text": c.text,
+            "page": c.page,
+        }
+        for c in body.chunks
+    ]
+    chunks.sort(key=lambda c: c["index"])
+    # Reindex densely if needed
+    for i, c in enumerate(chunks):
+        c["index"] = i
+    pages = [{"page": int(p.page), "text": p.text or ""} for p in body.pages]
+    page_count = max(
+        int(body.page_count or 1),
+        max((p["page"] for p in pages), default=1),
+        max((c["page"] or 1 for c in chunks), default=1),
+    )
+    book = store.finalize_book(
+        book_id=book_id,
+        language=lang,
+        voice=voice,
+        speed=speed,
+        chunks=chunks,
+        page_count=page_count,
+        pages=pages,
+    )
+    if body.progress is not None:
+        chunk_index = min(
+            max(0, int(body.progress.chunk_index)),
+            max(0, len(chunks) - 1),
+        )
+        store.save_progress(
+            book_id,
+            chunk_index=chunk_index,
+            offset_seconds=float(body.progress.offset_seconds or 0),
+            voice=body.progress.voice or voice,
+            speed=_normalize_speed(body.progress.speed, default=speed),
+        )
+        book = store.get_book(book_id)
+    return {
+        "book": book,
+        "status": "ready",
+        "message": "Book restored from browser storage",
+    }
 
 
 @app.delete("/api/books")
@@ -711,6 +832,15 @@ def index() -> FileResponse:
 def static_app_js() -> FileResponse:
     return FileResponse(
         STATIC / "app.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"},
+    )
+
+
+@app.get("/static/localStore.js")
+def static_local_store_js() -> FileResponse:
+    return FileResponse(
+        STATIC / "localStore.js",
         media_type="application/javascript",
         headers={"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"},
     )

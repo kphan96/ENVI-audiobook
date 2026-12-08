@@ -11,7 +11,7 @@
       href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;600;700&family=Literata:opsz,wght@7..72,500;7..72,700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/styles.css?v=1.0.6" />
+    <link rel="stylesheet" href="/static/styles.css?v=1.0.7" />
   </head>
   <body>
     <div class="shell">
@@ -70,6 +70,10 @@
             <h2>Library</h2>
             <button id="clearLibBtn" class="secondary small" type="button">Clear all</button>
           </div>
+          <p class="library-note">
+            Books are saved in this browser so they survive Render server restarts. Clearing site
+            data removes them.
+          </p>
           <ul class="library" id="library"></ul>
         </div>
       </section>
@@ -112,6 +116,7 @@
         </div>
       </section>
     </div>
-    <script src="/static/app.js?v=1.0.6"></script>
+    <script src="/static/localStore.js?v=1.0.7"></script>
+    <script src="/static/app.js?v=1.0.7"></script>
   </body>
 </html>
