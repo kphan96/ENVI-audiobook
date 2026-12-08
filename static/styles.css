@@ -11,7 +11,12 @@
   --radius: 16px;
   --font-display: "Literata", "Palatino Linotype", Georgia, serif;
   --font-ui: "DM Sans", "Segoe UI", sans-serif;
+  --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --shell-pad-x: clamp(0.55rem, 2.2vw, 1.1rem);
+  --shell-pad-y: clamp(0.55rem, 1.8vh, 1.15rem);
 }
 
 *,
@@ -20,13 +25,15 @@
   box-sizing: border-box;
 }
 
-html,
-body {
-  margin: 0;
-  min-height: 100%;
+html {
+  height: 100%;
+  height: 100dvh;
 }
 
 body {
+  margin: 0;
+  min-height: 100%;
+  min-height: 100dvh;
   font-family: var(--font-ui);
   color: var(--ink);
   background:
@@ -35,34 +42,49 @@ body {
     linear-gradient(165deg, #e8e1d2 0%, var(--paper) 42%, #e4ece7 100%);
   background-attachment: fixed;
   -webkit-tap-highlight-color: transparent;
+  overflow-x: hidden;
 }
 
 .shell {
-  width: min(640px, calc(100% - 1.25rem));
+  width: min(960px, calc(100% - (var(--shell-pad-x) * 2) - var(--safe-left) - var(--safe-right)));
   margin: 0 auto;
-  padding: 1.25rem 0 calc(2rem + var(--safe-bottom));
+  padding:
+    calc(var(--shell-pad-y) + var(--safe-top))
+    0
+    calc(var(--shell-pad-y) + var(--safe-bottom));
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
 }
 
 .brand {
-  margin-bottom: 1rem;
+  flex: 0 0 auto;
+  margin-bottom: clamp(0.45rem, 1.4vh, 0.9rem);
 }
 
 .brand h1 {
   font-family: var(--font-display);
   font-weight: 700;
-  font-size: clamp(1.85rem, 6vw, 2.6rem);
+  font-size: clamp(1.35rem, 4.5vw, 2.35rem);
   letter-spacing: -0.02em;
   line-height: 1.1;
   margin: 0;
 }
 
 .app-version {
-  margin: 0.35rem 0 0;
-  font-size: 0.8rem;
+  margin: 0.2rem 0 0;
+  font-size: clamp(0.7rem, 1.8vw, 0.8rem);
   font-weight: 600;
   letter-spacing: 0.04em;
   color: var(--muted, #5a726a);
   opacity: 0.85;
+}
+
+.view {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .view.hidden {
@@ -75,13 +97,17 @@ body {
   border-radius: var(--radius);
   box-shadow: var(--shadow);
   backdrop-filter: blur(10px);
-  padding: 1.1rem 1.1rem 1.25rem;
+  padding: clamp(0.75rem, 2vh, 1.15rem) clamp(0.75rem, 2.2vw, 1.15rem);
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .panel h2,
 .library-head h2 {
   font-family: var(--font-display);
-  font-size: 1.2rem;
+  font-size: clamp(1.05rem, 2.8vw, 1.2rem);
   margin: 0;
 }
 
@@ -96,13 +122,15 @@ label {
 }
 
 .field {
-  margin-bottom: 0.85rem;
+  margin-bottom: clamp(0.55rem, 1.5vh, 0.85rem);
+  flex: 0 0 auto;
 }
 
 .row {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 0.75rem;
+  flex: 0 0 auto;
 }
 
 @media (max-width: 420px) {
@@ -131,7 +159,7 @@ select {
   border: 1.5px dashed rgba(15, 110, 86, 0.45);
   border-radius: 14px;
   background: linear-gradient(180deg, rgba(15, 110, 86, 0.06), transparent);
-  padding: 1.35rem 1rem;
+  padding: clamp(0.9rem, 2.5vh, 1.35rem) 1rem;
   text-align: center;
   transition: border-color 180ms ease, background 180ms ease;
 }
@@ -144,7 +172,7 @@ select {
 .drop strong {
   display: block;
   margin-bottom: 0.35rem;
-  font-size: 1.05rem;
+  font-size: clamp(0.95rem, 2.8vw, 1.05rem);
 }
 
 .drop > span {
@@ -189,12 +217,17 @@ select {
   margin-top: 0.55rem;
 }
 
+.player-panel {
+  gap: clamp(0.25rem, 0.8vh, 0.45rem);
+}
+
 .player-actions {
-  margin-top: 0.75rem;
+  margin-top: clamp(0.35rem, 1vh, 0.65rem);
   display: grid;
   grid-template-columns: 1.15fr 0.85fr 1.15fr 0.85fr 1fr;
-  gap: 0.45rem;
+  gap: clamp(0.3rem, 1vw, 0.45rem);
   align-items: stretch;
+  flex: 0 0 auto;
 }
 
 .player-actions > button {
@@ -202,22 +235,8 @@ select {
   min-width: 0;
   padding-left: 0.45rem;
   padding-right: 0.45rem;
-  font-size: 0.92rem;
+  font-size: clamp(0.72rem, 2.4vw, 0.92rem);
   white-space: nowrap;
-}
-
-@media (max-width: 560px) {
-  .player-actions {
-    grid-template-columns: 1fr 0.75fr 1fr 0.75fr 0.9fr;
-    gap: 0.35rem;
-  }
-
-  .player-actions > button {
-    font-size: 0.78rem;
-    padding-left: 0.3rem;
-    padding-right: 0.3rem;
-    min-height: 2.75rem;
-  }
 }
 
 button {
@@ -272,10 +291,11 @@ audio[hidden] {
 }
 
 .status {
-  min-height: 1.25rem;
-  margin-top: 0.65rem;
+  min-height: 1.1rem;
+  margin-top: clamp(0.25rem, 0.8vh, 0.55rem);
   color: var(--ink-soft);
-  font-size: 0.92rem;
+  font-size: clamp(0.8rem, 2.2vw, 0.92rem);
+  flex: 0 0 auto;
 }
 
 .status.error {
@@ -287,7 +307,8 @@ audio[hidden] {
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  margin: 1.1rem 0 0.35rem;
+  margin: clamp(0.55rem, 1.5vh, 1rem) 0 0.35rem;
+  flex: 0 0 auto;
 }
 
 .library {
@@ -296,7 +317,8 @@ audio[hidden] {
   padding: 0;
   display: grid;
   gap: 0.55rem;
-  max-height: min(52vh, 420px);
+  flex: 1 1 auto;
+  min-height: 8rem;
   overflow: auto;
   -webkit-overflow-scrolling: touch;
 }
@@ -365,14 +387,23 @@ audio[hidden] {
 }
 
 .player-top {
-  margin-bottom: 0.75rem;
+  margin-bottom: 0;
+  flex: 0 0 auto;
 }
 
 .book-title {
   font-family: var(--font-display);
-  font-size: clamp(1.15rem, 4vw, 1.4rem);
+  font-size: clamp(1rem, 3.4vw, 1.35rem);
   margin: 0;
   line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.page-seek {
+  margin: 0;
+  flex: 0 0 auto;
 }
 
 .page-seek-label {
@@ -380,7 +411,7 @@ audio[hidden] {
   align-items: baseline;
   justify-content: space-between;
   gap: 0.75rem;
-  margin-bottom: 0.55rem;
+  margin-bottom: clamp(0.25rem, 0.8vh, 0.45rem);
 }
 
 .page-seek-title {
@@ -393,20 +424,20 @@ audio[hidden] {
 
 .page-count {
   font-family: var(--font-display);
-  font-size: 0.98rem;
+  font-size: clamp(0.9rem, 2.6vw, 0.98rem);
   font-weight: 700;
   color: var(--ink);
   white-space: nowrap;
 }
 
 .page-nav-btn {
-  min-height: 3rem;
+  min-height: 2.85rem;
   border-radius: 999px;
   border: 1px solid var(--line);
   background: rgba(255, 255, 255, 0.72);
   color: var(--ink);
-  font-family: var(--font-body);
-  font-size: 1rem;
+  font-family: var(--font-ui);
+  font-size: inherit;
   font-weight: 700;
   letter-spacing: 0.01em;
   touch-action: manipulation;
@@ -427,16 +458,17 @@ audio[hidden] {
 
 .now-reading {
   font-family: var(--font-display);
-  font-size: 1.02rem;
-  line-height: 1.45;
+  font-size: clamp(0.95rem, 2.6vw, 1.08rem);
+  line-height: 1.5;
   background: rgba(255, 255, 255, 0.55);
   border-radius: 14px;
-  padding: 0.85rem 0.95rem;
+  padding: clamp(0.7rem, 1.8vh, 1rem) clamp(0.75rem, 2vw, 1.05rem);
   border: 1px solid var(--line);
-  /* Fixed box so page turns don't resize the whole player */
-  height: min(42vh, 360px);
-  min-height: min(42vh, 360px);
-  max-height: min(42vh, 360px);
+  /* Grow to fill leftover viewport so more text is visible without resizing chrome */
+  flex: 1 1 auto;
+  min-height: clamp(14rem, 48vh, 36rem);
+  height: auto;
+  max-height: none;
   overflow: auto;
   -webkit-overflow-scrolling: touch;
   white-space: pre-wrap;
@@ -450,16 +482,13 @@ audio[hidden] {
   -webkit-box-decoration-break: clone;
 }
 
-.page-seek {
-  margin: 0.35rem 0 0.55rem;
-}
-
 .progress-bar {
-  margin: 0.85rem 0 0.55rem;
+  margin: clamp(0.35rem, 1vh, 0.65rem) 0;
   height: 8px;
   border-radius: 999px;
   background: rgba(21, 32, 43, 0.1);
   overflow: hidden;
+  flex: 0 0 auto;
 }
 
 .progress-bar > span {
@@ -473,4 +502,93 @@ audio[hidden] {
 audio {
   width: 100%;
   margin-top: 0.25rem;
+}
+
+/* Narrow phones */
+@media (max-width: 560px) {
+  .player-actions {
+    grid-template-columns: 1fr 0.75fr 1fr 0.75fr 0.9fr;
+  }
+
+  .player-actions > button {
+    padding-left: 0.28rem;
+    padding-right: 0.28rem;
+    min-height: 2.65rem;
+  }
+
+  .now-reading {
+    min-height: clamp(12rem, 52vh, 28rem);
+  }
+}
+
+/* Landscape phones / short viewports: keep controls + enlarge text pane */
+@media (max-height: 560px) and (orientation: landscape) {
+  .brand {
+    margin-bottom: 0.3rem;
+  }
+
+  .brand h1 {
+    font-size: clamp(1.05rem, 3.8vh, 1.45rem);
+  }
+
+  .app-version {
+    display: none;
+  }
+
+  .panel {
+    padding: 0.55rem 0.7rem 0.65rem;
+  }
+
+  .drop {
+    padding: 0.65rem 0.75rem;
+  }
+
+  .now-reading {
+    min-height: clamp(8rem, 58dvh, 22rem);
+    font-size: clamp(0.88rem, 2.8vh, 1rem);
+    line-height: 1.4;
+    padding: 0.55rem 0.7rem;
+  }
+
+  .player-actions > button,
+  .page-nav-btn {
+    min-height: 2.35rem;
+    padding-top: 0.4rem;
+    padding-bottom: 0.4rem;
+  }
+
+  .progress-bar {
+    margin: 0.3rem 0;
+    height: 6px;
+  }
+
+  .status {
+    min-height: 0.95rem;
+    margin-top: 0.2rem;
+  }
+}
+
+/* Tablets & desktop: wider reading column */
+@media (min-width: 768px) {
+  .shell {
+    width: min(880px, calc(100% - 2rem));
+  }
+
+  .now-reading {
+    min-height: clamp(18rem, 58vh, 42rem);
+    font-size: 1.08rem;
+  }
+}
+
+@media (min-width: 1100px) {
+  .shell {
+    width: min(960px, calc(100% - 2.5rem));
+  }
+}
+
+/* Tall desktop / portrait tablet: give reading pane most of the screen */
+@media (min-height: 900px) and (orientation: portrait) {
+  .now-reading {
+    min-height: clamp(22rem, 62vh, 48rem);
+  }
 }
