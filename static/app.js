@@ -50,6 +50,7 @@
     primedNext: null, // { index, url }
     primingNext: false,
     pageAudioReady: false,
+    bookAudioReady: false,
     pageHoldTimer: null,
     pageHoldDelay: 420,
     pageNavToken: 0,
@@ -453,20 +454,23 @@
 
   function updatePageNavEnabled() {
     const bookOn = !!state.book && state.audioReady;
-    const canNav = bookOn && !state.playing;
+    const canNav = bookOn && !state.playing && state.bookAudioReady;
     if (els.pagePrevBtn) {
       els.pagePrevBtn.disabled = !canNav || state.page <= 1;
     }
     if (els.pageNextBtn) {
       els.pageNextBtn.disabled = !canNav || state.page >= state.pageCount;
     }
-    // Play only when current page audio is ready; while playing it becomes Stop.
+    // Play only after whole-book audio is prepared; while playing it becomes Stop.
     if (els.playPageBtn) {
       if (state.playing) {
         els.playPageBtn.disabled = false;
       } else {
-        els.playPageBtn.disabled = !bookOn || !state.pageAudioReady;
+        els.playPageBtn.disabled = !bookOn || !state.bookAudioReady || !state.pageAudioReady;
       }
+    }
+    if (els.continueBtn) {
+      els.continueBtn.disabled = !bookOn || !state.bookAudioReady || state.playing;
     }
   }
 
@@ -494,9 +498,9 @@
 
   function enablePlayer(on) {
     state.audioReady = !!on;
-    els.continueBtn.disabled = !on;
     if (!on) {
       state.pageAudioReady = false;
+      state.bookAudioReady = false;
       setPlayStopUi(false);
     }
     updatePageNavEnabled();
@@ -526,7 +530,7 @@
     }
     setPlayStopUi(false);
     // Current page was audibly playing, so Play can start it from the beginning.
-    if (state.book && state.audioReady) {
+    if (state.book && state.audioReady && state.bookAudioReady) {
       state.pageAudioReady = true;
     }
     setTimeout(() => {
@@ -534,6 +538,48 @@
     }, 200);
     scheduleSave();
     updatePageNavEnabled();
+  }
+
+  async function prepareEntireBookAudio() {
+    if (!state.book || state.chunkCount <= 0) {
+      state.bookAudioReady = false;
+      state.pageAudioReady = false;
+      updatePageNavEnabled();
+      return false;
+    }
+    state.bookAudioReady = false;
+    state.pageAudioReady = false;
+    updatePageNavEnabled();
+    setStatus(
+      els.playerStatus,
+      `Preparing all audio (0 / ${state.chunkCount})… Please wait before changing pages.`
+    );
+    try {
+      await prepareBookAudio({
+        start: 0,
+        stopAfter: state.chunkCount,
+        statusEl: els.playerStatus,
+        label: "Preparing all audio",
+      });
+      state.bookAudioReady = true;
+      state.pageAudioReady = true;
+      updatePageNavEnabled();
+      setStatus(
+        els.playerStatus,
+        `All audio ready (${state.chunkCount} sections). You can change pages freely.`
+      );
+      return true;
+    } catch (err) {
+      state.bookAudioReady = false;
+      state.pageAudioReady = false;
+      updatePageNavEnabled();
+      setStatus(
+        els.playerStatus,
+        err?.message || "Failed to prepare book audio.",
+        true
+      );
+      return false;
+    }
   }
 
   function stopPageHold() {
@@ -763,15 +809,14 @@
       persistBookToLocal(bookId).catch(() => {});
       showPlayer();
       enablePlayer(true);
+      state.bookAudioReady = false;
       state.pageAudioReady = false;
       updatePageNavEnabled();
-      const ready = await preparePageAudio(state.page);
+      const ready = await prepareEntireBookAudio();
       if (!ready) {
-        throw new Error(`Could not prepare page ${state.page} audio.`);
+        throw new Error("Could not prepare book audio.");
       }
-      // Warm a short window ahead — not the whole book
-      const until = readyWindowEnd(state.chunkIndex);
-      startBackgroundPrepare(until, 24);
+      setStatus(els.uploadStatus, `Ready — “${book.title}”`);
     } catch (err) {
       setStatus(els.uploadStatus, err.message, true);
       throw err;
@@ -1114,19 +1159,20 @@
     }
   }
 
-  async function seekPageOnly(page, { prepare = true } = {}) {
+  async function seekPageOnly(page) {
     if (!state.book) return;
     if (state.playing) {
       setStatus(els.playerStatus, "Stop playback before changing page.", true);
       updatePageNavEnabled();
       return;
     }
+    if (!state.bookAudioReady) {
+      setStatus(els.playerStatus, "Wait until all book audio is prepared.", true);
+      return;
+    }
     page = Math.min(Math.max(1, Number(page) || 1), state.pageCount);
     const token = ++state.pageLoadToken;
-    const navToken = ++state.pageNavToken;
     state.seekingPage = false;
-    state.pageAudioReady = false;
-    updatePageNavEnabled();
     revokePrimedNext();
 
     const data = await loadPageView(page);
@@ -1142,31 +1188,25 @@
 
     // Point progress at this page's first chunk; Play always starts here.
     state.chunkIndex = data.first_chunk;
+    state.pageAudioReady = true;
     updateProgressUI();
-
-    if (!prepare) {
-      setStatus(els.playerStatus, `Page ${page} — release to prepare audio`);
-      prefetch(data.first_chunk);
-      return;
-    }
-
-    await preparePageAudio(page, { token: navToken });
+    setStatus(els.playerStatus, `Page ${page} — press Play`);
+    primeNextChunk(data.first_chunk);
   }
 
-  async function nudgePage(delta, { prepare = true } = {}) {
+  async function nudgePage(delta) {
     if (!state.book || !state.audioReady) return;
     if (state.playing) {
       setStatus(els.playerStatus, "Stop playback before changing page.", true);
       return;
     }
-    const next = Math.min(Math.max(1, state.page + delta), state.pageCount);
-    if (next === state.page && prepare) {
-      // Same page (edge) — still ensure audio readiness.
-      await preparePageAudio(next);
+    if (!state.bookAudioReady) {
+      setStatus(els.playerStatus, "Wait until all book audio is prepared.", true);
       return;
     }
+    const next = Math.min(Math.max(1, state.page + delta), state.pageCount);
     if (next === state.page) return;
-    await seekPageOnly(next, { prepare });
+    await seekPageOnly(next);
   }
 
   function bindHoldPageNav(btn, delta) {
@@ -1178,37 +1218,27 @@
         setStatus(els.playerStatus, "Stop playback before changing page.", true);
         return;
       }
+      if (!state.bookAudioReady) {
+        setStatus(els.playerStatus, "Wait until all book audio is prepared.", true);
+        return;
+      }
       if (btn.disabled) return;
       stopPageHold();
       state.pageHoldDelay = 420;
-      // Immediate single-page step without waiting for full prepare.
-      nudgePage(delta, { prepare: false }).catch((err) =>
-        setStatus(els.playerStatus, err.message, true)
-      );
+      nudgePage(delta).catch((err) => setStatus(els.playerStatus, err.message, true));
       const tick = () => {
-        if (state.playing || btn.disabled) {
+        if (state.playing || btn.disabled || !state.bookAudioReady) {
           stopPageHold();
           return;
         }
         state.pageHoldDelay = Math.max(70, Math.round(state.pageHoldDelay * 0.82));
-        nudgePage(delta, { prepare: false }).catch((err) =>
-          setStatus(els.playerStatus, err.message, true)
-        );
+        nudgePage(delta).catch((err) => setStatus(els.playerStatus, err.message, true));
         state.pageHoldTimer = setTimeout(tick, state.pageHoldDelay);
       };
       state.pageHoldTimer = setTimeout(tick, state.pageHoldDelay);
     };
     const onUp = () => {
-      const wasHolding = !!state.pageHoldTimer || state.pageHoldDelay < 420;
       stopPageHold();
-      if (!state.book || state.playing) return;
-      // After click or hold, prepare the page that is now displayed.
-      preparePageAudio(state.page, { token: ++state.pageNavToken }).catch((err) =>
-        setStatus(els.playerStatus, err.message, true)
-      );
-      if (wasHolding) {
-        /* prepare kicked above */
-      }
     };
     btn.addEventListener("pointerdown", onDown);
     btn.addEventListener("pointerup", onUp);
@@ -1219,8 +1249,8 @@
 
   async function playCurrentPage() {
     if (!state.book || !state.audioReady) return;
-    if (!state.pageAudioReady) {
-      setStatus(els.playerStatus, "Wait until this page’s audio is ready.", true);
+    if (!state.bookAudioReady || !state.pageAudioReady) {
+      setStatus(els.playerStatus, "Wait until book audio is ready.", true);
       return;
     }
     const page = state.page || 1;
@@ -1314,16 +1344,16 @@
       await refreshLibrary();
       showPlayer();
       enablePlayer(true);
+      state.bookAudioReady = false;
       state.pageAudioReady = false;
       updatePageNavEnabled();
       setStatus(
         els.uploadStatus,
-        `Preparing opening audio… (page ${state.page} of ${state.pageCount})`
+        `Preparing all audio for “${readyBook.title}”…`
       );
       try {
-        const ready = await preparePageAudio(state.page);
+        const ready = await prepareEntireBookAudio();
         if (ready) {
-          startBackgroundPrepare(readyWindowEnd(state.chunkIndex), 24);
           setStatus(
             els.uploadStatus,
             `Ready — “${readyBook.title}” (saved on this device)`
@@ -1331,17 +1361,18 @@
         } else {
           setStatus(
             els.uploadStatus,
-            `Book loaded, but page ${state.page} audio is not ready yet.`,
+            `Book loaded, but audio is not ready yet.`,
             true
           );
         }
       } catch (prepErr) {
         console.warn("Opening audio prepare failed", prepErr);
+        state.bookAudioReady = false;
         state.pageAudioReady = false;
         updatePageNavEnabled();
         setStatus(
           els.playerStatus,
-          `Book ready, but audio prep failed: ${prepErr.message}. Change page or retry.`,
+          `Book ready, but audio prep failed: ${prepErr.message}.`,
           true
         );
       }
@@ -1424,13 +1455,22 @@
   ["voice", "speed"].forEach((id) => {
     $(id).addEventListener("change", async () => {
       if (!state.book) return;
+      stopPlayback();
       await saveProgress();
-      // Speed/voice is baked into each MP3 by Edge TTS — new audio is made on next Play
+      revokePrimedNext();
+      state.bookAudioReady = false;
+      state.pageAudioReady = false;
+      updatePageNavEnabled();
+      setStatus(els.uploadStatus, "Voice/speed changed — rebuilding all audio…");
+      showPlayer();
+      const ready = await prepareEntireBookAudio();
       setStatus(
-        els.playerStatus,
-        "Speed/voice saved. New audio generates when you press Play (normal)."
+        els.uploadStatus,
+        ready
+          ? `Audio rebuilt for “${state.book.title}”.`
+          : "Audio rebuild failed — open the book again.",
+        !ready
       );
-      setStatus(els.uploadStatus, "Speed/voice updated — tap Play to rebuild audio.");
     });
   });
 

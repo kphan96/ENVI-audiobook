@@ -11,7 +11,7 @@
       href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;600;700&family=Literata:opsz,wght@7..72,500;7..72,700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/styles.css?v=1.0.7" />
+    <link rel="stylesheet" href="/static/styles.css?v=1.0.8" />
   </head>
   <body>
     <div class="shell">
@@ -85,23 +85,14 @@
             <h2 id="bookTitle" class="book-title">—</h2>
           </div>
 
-          <div class="now-reading" id="nowReading">No book loaded yet.</div>
-
           <div class="page-seek">
             <div class="page-seek-label">
               <span class="page-seek-title">Page</span>
               <span id="pageLabel" class="page-count">Page 0/0</span>
             </div>
-            <div class="page-nav" role="group" aria-label="Page navigation">
-              <button id="pagePrevBtn" class="page-nav-btn" type="button" disabled aria-label="Previous page">
-                ‹ Prev
-              </button>
-              <button id="pageNextBtn" class="page-nav-btn" type="button" disabled aria-label="Next page">
-                Next ›
-              </button>
-            </div>
-            <p class="page-nav-hint">Tap for one page · hold to flip faster. Stop playback to change page.</p>
           </div>
+
+          <div class="now-reading" id="nowReading">No book loaded yet.</div>
 
           <div class="progress-bar" aria-hidden="true"><span id="barFill"></span></div>
 
@@ -109,14 +100,23 @@
 
           <div class="actions player-actions">
             <button id="continueBtn" class="warn" type="button" disabled>Continue last read</button>
-            <button id="playPageBtn" class="accent" type="button" disabled>Play</button>
+            <div class="playback-nav" role="group" aria-label="Playback and page">
+              <button id="pagePrevBtn" class="page-nav-btn" type="button" disabled aria-label="Previous page">
+                ‹ Prev
+              </button>
+              <button id="playPageBtn" class="accent" type="button" disabled>Play</button>
+              <button id="pageNextBtn" class="page-nav-btn" type="button" disabled aria-label="Next page">
+                Next ›
+              </button>
+            </div>
             <button id="backBtn" class="library-btn" type="button">Library</button>
           </div>
+          <p class="page-nav-hint">Hold Prev/Next to flip faster. Stop playback to change page.</p>
           <div class="status" id="playerStatus"></div>
         </div>
       </section>
     </div>
-    <script src="/static/localStore.js?v=1.0.7"></script>
-    <script src="/static/app.js?v=1.0.7"></script>
+    <script src="/static/localStore.js?v=1.0.8"></script>
+    <script src="/static/app.js?v=1.0.8"></script>
   </body>
 </html>
