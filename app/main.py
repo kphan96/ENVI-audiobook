@@ -41,7 +41,7 @@ for d in (UPLOADS, AUDIO, STATIC):
 
 store = ProgressStore(DB_PATH)
 
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 PROCESS_BATCH_PAGES = 10
 
 app = FastAPI(title="EN-VI Audiobook", version=APP_VERSION)

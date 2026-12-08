@@ -11,7 +11,7 @@
       href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;600;700&family=Literata:opsz,wght@7..72,500;7..72,700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/styles.css?v=1.0.5" />
+    <link rel="stylesheet" href="/static/styles.css?v=1.0.6" />
   </head>
   <body>
     <div class="shell">
@@ -85,10 +85,18 @@
 
           <div class="page-seek">
             <div class="page-seek-label">
-              <label for="pageSlider">Go to page</label>
+              <span class="page-seek-title">Page</span>
               <span id="pageLabel" class="page-count">Page 0/0</span>
             </div>
-            <input id="pageSlider" type="range" min="1" max="1" value="1" disabled />
+            <div class="page-nav" role="group" aria-label="Page navigation">
+              <button id="pagePrevBtn" class="page-nav-btn" type="button" disabled aria-label="Previous page">
+                ‹ Prev
+              </button>
+              <button id="pageNextBtn" class="page-nav-btn" type="button" disabled aria-label="Next page">
+                Next ›
+              </button>
+            </div>
+            <p class="page-nav-hint">Tap for one page · hold to flip faster. Stop playback to change page.</p>
           </div>
 
           <div class="progress-bar" aria-hidden="true"><span id="barFill"></span></div>
@@ -104,6 +112,6 @@
         </div>
       </section>
     </div>
-    <script src="/static/app.js?v=1.0.5"></script>
+    <script src="/static/app.js?v=1.0.6"></script>
   </body>
 </html>
