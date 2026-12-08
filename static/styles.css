@@ -154,6 +154,13 @@ select {
   margin-bottom: 0.65rem;
 }
 
+.drop-limit {
+  display: block;
+  margin-top: 0.7rem;
+  font-size: 0.78rem;
+  color: var(--muted, #5a726a);
+}
+
 .file-btn {
   display: inline-flex;
   align-items: center;
@@ -185,19 +192,32 @@ select {
 .player-actions {
   margin-top: 0.75rem;
   display: grid;
-  gap: 0.55rem;
-}
-
-.playback-nav {
-  display: grid;
-  grid-template-columns: 1fr 1.2fr 1fr;
-  gap: 0.5rem;
+  grid-template-columns: 1.15fr 0.85fr 1.15fr 0.85fr 1fr;
+  gap: 0.45rem;
   align-items: stretch;
 }
 
-.playback-nav .accent,
-.playback-nav .stop {
+.player-actions > button {
   width: 100%;
+  min-width: 0;
+  padding-left: 0.45rem;
+  padding-right: 0.45rem;
+  font-size: 0.92rem;
+  white-space: nowrap;
+}
+
+@media (max-width: 560px) {
+  .player-actions {
+    grid-template-columns: 1fr 0.75fr 1fr 0.75fr 0.9fr;
+    gap: 0.35rem;
+  }
+
+  .player-actions > button {
+    font-size: 0.78rem;
+    padding-left: 0.3rem;
+    padding-right: 0.3rem;
+    min-height: 2.75rem;
+  }
 }
 
 button {
@@ -268,13 +288,6 @@ audio[hidden] {
   justify-content: space-between;
   gap: 0.75rem;
   margin: 1.1rem 0 0.35rem;
-}
-
-.library-note {
-  margin: 0 0 0.75rem;
-  font-size: 0.78rem;
-  line-height: 1.4;
-  color: var(--muted, #5a726a);
 }
 
 .library {
@@ -410,13 +423,6 @@ audio[hidden] {
 .page-nav-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
-}
-
-.page-nav-hint {
-  margin: 0.15rem 0 0;
-  font-size: 0.78rem;
-  line-height: 1.35;
-  color: var(--muted, #5a726a);
 }
 
 .now-reading {

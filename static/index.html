@@ -11,7 +11,7 @@
       href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;600;700&family=Literata:opsz,wght@7..72,500;7..72,700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/styles.css?v=1.0.8" />
+    <link rel="stylesheet" href="/static/styles.css?v=1.0.9" />
   </head>
   <body>
     <div class="shell">
@@ -28,6 +28,7 @@
               <strong>Drop PDF / Word / TXT here</strong>
               <span>or</span>
               <label class="file-btn" for="file">Choose File</label>
+              <span class="drop-limit">Max file size: 80 MB</span>
               <input
                 id="file"
                 type="file"
@@ -70,10 +71,6 @@
             <h2>Library</h2>
             <button id="clearLibBtn" class="secondary small" type="button">Clear all</button>
           </div>
-          <p class="library-note">
-            Books are saved in this browser so they survive Render server restarts. Clearing site
-            data removes them.
-          </p>
           <ul class="library" id="library"></ul>
         </div>
       </section>
@@ -98,25 +95,22 @@
 
           <audio id="audio" preload="auto" hidden></audio>
 
-          <div class="actions player-actions">
-            <button id="continueBtn" class="warn" type="button" disabled>Continue last read</button>
-            <div class="playback-nav" role="group" aria-label="Playback and page">
-              <button id="pagePrevBtn" class="page-nav-btn" type="button" disabled aria-label="Previous page">
-                ‹ Prev
-              </button>
-              <button id="playPageBtn" class="accent" type="button" disabled>Play</button>
-              <button id="pageNextBtn" class="page-nav-btn" type="button" disabled aria-label="Next page">
-                Next ›
-              </button>
-            </div>
+          <div class="actions player-actions" role="group" aria-label="Playback and page">
+            <button id="continueBtn" class="warn" type="button" disabled>Continue</button>
+            <button id="pagePrevBtn" class="page-nav-btn" type="button" disabled aria-label="Previous page">
+              ‹ Prev
+            </button>
+            <button id="playPageBtn" class="accent" type="button" disabled>Play</button>
+            <button id="pageNextBtn" class="page-nav-btn" type="button" disabled aria-label="Next page">
+              Next ›
+            </button>
             <button id="backBtn" class="library-btn" type="button">Library</button>
           </div>
-          <p class="page-nav-hint">Hold Prev/Next to flip faster. Stop playback to change page.</p>
           <div class="status" id="playerStatus"></div>
         </div>
       </section>
     </div>
-    <script src="/static/localStore.js?v=1.0.8"></script>
-    <script src="/static/app.js?v=1.0.8"></script>
+    <script src="/static/localStore.js?v=1.0.9"></script>
+    <script src="/static/app.js?v=1.0.9"></script>
   </body>
 </html>

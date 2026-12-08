@@ -41,8 +41,9 @@ for d in (UPLOADS, AUDIO, STATIC):
 
 store = ProgressStore(DB_PATH)
 
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 PROCESS_BATCH_PAGES = 10
+MAX_UPLOAD_BYTES = 80 * 1024 * 1024  # 80 MB
 
 app = FastAPI(title="EN-VI Audiobook", version=APP_VERSION)
 
@@ -422,8 +423,11 @@ async def upload_book(
                 if not chunk:
                     break
                 total += len(chunk)
-                if total > 80 * 1024 * 1024:
-                    raise HTTPException(400, "File too large (max 80 MB)")
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        400,
+                        f"File too large (max {MAX_UPLOAD_BYTES // (1024 * 1024)} MB).",
+                    )
                 hasher.update(chunk)
                 out.write(chunk)
     except HTTPException:
