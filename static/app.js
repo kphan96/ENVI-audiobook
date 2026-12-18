@@ -41,7 +41,9 @@
     saveTimer: null,
     prefetching: new Set(),
     seekingPage: false,
-    prepareAbort: null,
+    prepareForegroundAbort: null,
+    prepareBackgroundAbort: null,
+    preparedChunkKeys: new Set(),
     ignorePause: false,
     audioReady: false,
     uploading: false,
@@ -139,14 +141,39 @@
     }
   }
 
-  function abortPrepare(clearStatus = false) {
-    if (state.prepareAbort) {
-      state.prepareAbort.aborted = true;
-      state.prepareAbort = null;
+  function abortPrepare(arg = false) {
+    const opts =
+      typeof arg === "object" && arg != null
+        ? arg
+        : { clearStatus: !!arg, foregroundOnly: false };
+    const { clearStatus = false, foregroundOnly = false } = opts;
+    if (state.prepareForegroundAbort) {
+      state.prepareForegroundAbort.aborted = true;
+      state.prepareForegroundAbort = null;
+    }
+    if (!foregroundOnly && state.prepareBackgroundAbort) {
+      state.prepareBackgroundAbort.aborted = true;
+      state.prepareBackgroundAbort = null;
     }
     if (clearStatus) {
       setStatus(els.uploadStatus, "");
     }
+  }
+
+  function chunkAudioKey(index) {
+    return `${index}:${els.voice.value}:${currentSpeed()}`;
+  }
+
+  function markChunkAudioReady(index) {
+    state.preparedChunkKeys.add(chunkAudioKey(index));
+  }
+
+  function isChunkAudioReady(index) {
+    return state.preparedChunkKeys.has(chunkAudioKey(index));
+  }
+
+  function clearPreparedChunkKeys() {
+    state.preparedChunkKeys.clear();
   }
 
   function showHome() {
@@ -712,6 +739,7 @@
   async function loadBookData(bookId) {
     const book = await api(`/api/books/${bookId}`);
     const pageData = await api(`/api/books/${bookId}/pages`);
+    clearPreparedChunkKeys();
     state.book = book;
     state.chunkCount = book.chunk_count;
     state.chunkIndex = book.progress?.chunk_index || 0;
@@ -835,13 +863,15 @@
     statusEl = els.uploadStatus,
     label = "Preparing audio",
     stopAfter = null,
+    background = false,
   } = {}) {
     if (!state.book) return { done: true, next_index: 0, total: 0 };
-    if (state.prepareAbort) {
-      state.prepareAbort.aborted = true;
+    const abortSlot = background ? "prepareBackgroundAbort" : "prepareForegroundAbort";
+    if (state[abortSlot]) {
+      state[abortSlot].aborted = true;
     }
     const token = { aborted: false };
-    state.prepareAbort = token;
+    state[abortSlot] = token;
 
     let index = Math.max(0, start);
     let last = null;
@@ -864,9 +894,17 @@
           limit: 6,
         }),
       });
+      if (last?.start != null && last?.end != null) {
+        for (let i = last.start; i < last.end; i += 1) {
+          markChunkAudioReady(i);
+        }
+      }
       if (token.aborted) break;
       index = last.next_index;
       if (last.done) break;
+    }
+    if (state[abortSlot] === token) {
+      state[abortSlot] = null;
     }
     return last || { done: index >= state.chunkCount, next_index: index, total: state.chunkCount };
   }
@@ -879,6 +917,7 @@
       stopAfter,
       statusEl: null, // quiet — do not block UI
       label: "Preparing audio",
+      background: true,
     }).catch((err) => {
       console.warn("Background prepare failed", err);
     });
@@ -922,6 +961,7 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ voice: preferredVoice, speed }),
     });
+    markChunkAudioReady(index);
     const voice = generated?.voice || preferredVoice;
     const baseUrl =
       generated?.url ||
@@ -1068,14 +1108,23 @@
     if (state.prefetching.has(key)) return;
     state.prefetching.add(key);
     try {
-      await api(`/api/books/${state.book.id}/chunks/${index}/audio`, {
+      const result = await api(`/api/books/${state.book.id}/prepare`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           voice: els.voice.value,
           speed: currentSpeed(),
+          start: index,
+          limit: 1,
         }),
       });
+      if (result && result.start != null && result.end != null) {
+        for (let i = result.start; i < result.end; i += 1) {
+          markChunkAudioReady(i);
+        }
+      } else {
+        markChunkAudioReady(index);
+      }
     } catch (_) {
       /* prefetch best-effort */
     } finally {
@@ -1103,14 +1152,40 @@
       setStatus(els.playerStatus, `Preparing page ${page}…`);
     }
     try {
-      await prepareBookAudio({
-        start: info.first_chunk,
-        stopAfter: info.first_chunk + 1,
-        statusEl: quiet ? null : els.playerStatus,
-        label: `Preparing page ${page}`,
-      });
-      if (token != null && token !== state.pageNavToken) return false;
-      await resolveChunkAudioUrl(info.first_chunk);
+      const firstIndex = info.first_chunk;
+      const primedFirst =
+        state.primedNext?.index === firstIndex &&
+        (state.primedNext.objectUrl || state.primedNext.url);
+      if (primedFirst) {
+        /* blob already in memory */
+      } else if (isChunkAudioReady(firstIndex)) {
+        // Background prepare already synthesized this clip — enable Play immediately.
+        state.pageAudioReady = true;
+        state.chunkIndex = firstIndex;
+        updatePageNavEnabled();
+        if (!quiet) {
+          setStatus(els.playerStatus, `Page ${page} ready — press Play`);
+        }
+        resolveChunkAudioUrl(firstIndex).catch((err) => {
+          console.warn("Page audio URL refresh failed", err);
+        });
+        startBackgroundPrepare(
+          firstIndex + 1,
+          Math.max(
+            ((info.last_chunk != null ? info.last_chunk : firstIndex) + 1) - firstIndex + 18,
+            24
+          )
+        );
+        primeNextChunk(firstIndex);
+        const nextPage = pageInfo(page + 1);
+        if (nextPage?.first_chunk != null) {
+          prefetch(nextPage.first_chunk);
+        }
+        if (token != null && token !== state.pageNavToken) return false;
+        return true;
+      } else {
+        await resolveChunkAudioUrl(firstIndex);
+      }
       if (token != null && token !== state.pageNavToken) return false;
       state.pageAudioReady = true;
       state.chunkIndex = info.first_chunk;
@@ -1122,6 +1197,10 @@
       // Warm the rest of this page + a few pages ahead while the user reads/plays.
       startBackgroundPrepare(info.first_chunk + 1, Math.max(pageEnd - info.first_chunk + 18, 24));
       primeNextChunk(info.first_chunk);
+      const nextPage = pageInfo(page + 1);
+      if (nextPage?.first_chunk != null) {
+        prefetch(nextPage.first_chunk);
+      }
       return true;
     } catch (err) {
       if (token != null && token !== state.pageNavToken) return false;
@@ -1148,7 +1227,15 @@
     const navToken = ++state.pageNavToken;
     state.seekingPage = false;
     revokePrimedNext();
-    abortPrepare(false);
+    // Keep background TTS running so skipped-to pages are often already cached.
+    abortPrepare({ foregroundOnly: true });
+
+    state.page = page;
+    state.pageAudioReady = false;
+    state.chunkIndex =
+      pageInfo(page)?.first_chunk != null ? pageInfo(page).first_chunk : state.chunkIndex;
+    updateProgressUI();
+    scheduleSave();
 
     const data = await loadPageView(page);
     if (token !== state.pageLoadToken) return;
@@ -1429,6 +1516,8 @@
       stopPlayback();
       await saveProgress();
       revokePrimedNext();
+      clearPreparedChunkKeys();
+      abortPrepare({ clearStatus: false });
       state.pageAudioReady = false;
       updatePageNavEnabled();
       setStatus(els.uploadStatus, "Voice/speed changed — preparing this page…");
