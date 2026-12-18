@@ -51,3 +51,14 @@ Or use:
 - Audio is generated per text chunk on demand and cached under `data/audio/`
 - Library / progress live in `data/library.db`
 - Uploaded files are stored in `data/uploads/`
+
+## Deploy (Render)
+
+**Production:** https://envi-audiobook.onrender.com/
+
+Each push to `main` should deploy automatically when the Render web service is linked to this GitHub repository (`kphan96/ENVI-audiobook`), branch `main`, with auto-deploy enabled. Infrastructure is declared in [`render.yaml`](render.yaml) (`autoDeployTrigger: commit`).
+
+1. In [Render Dashboard](https://dashboard.render.com/) → **envi-audiobook** → **Settings**, confirm **Repository** points at this repo and **Auto-Deploy** is **Yes** for `main`.
+2. Optional redundant trigger: **Settings** → **Deploy Hook** → copy the URL → GitHub **Settings** → **Secrets** → `RENDER_DEPLOY_HOOK`. The workflow [`.github/workflows/deploy-render.yml`](.github/workflows/deploy-render.yml) POSTs it on each `main` push and curls `/api/health` afterward.
+
+Manual deploy: Render → **Manual Deploy** → **Deploy latest commit**.
