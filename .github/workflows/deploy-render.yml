@@ -1,0 +1,33 @@
+name: Deploy to Render
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      # Render auto-deploys on git push when the service is linked to this repo.
+      # Optional: set RENDER_DEPLOY_HOOK in repo secrets to also POST Render's hook URL.
+      - name: Trigger Render deploy hook (optional)
+        env:
+          RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          if [ -n "$RENDER_DEPLOY_HOOK" ]; then
+            curl -fsS -X POST "$RENDER_DEPLOY_HOOK"
+          else
+            echo "RENDER_DEPLOY_HOOK not set; relying on Render Git auto-deploy."
+          fi
+
+      - name: Wait for deploy
+        run: sleep 120
+
+      - name: Verify production health
+        run: |
+          curl -fsS "https://envi-audiobook.onrender.com/api/health" | tee /tmp/health.json
+          python3 -c "import json; d=json.load(open('/tmp/health.json')); assert d.get('ok') is True, d"
