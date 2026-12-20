@@ -670,9 +670,21 @@
   }
 
   function scrollActiveChunkIntoView() {
-    const activeEl = els.nowReading.querySelector(".active-chunk");
-    if (!activeEl) return;
-    activeEl.scrollIntoView({ block: "center", behavior: "smooth", inline: "nearest" });
+    const pane = els.nowReading;
+    const activeEl = pane?.querySelector(".active-chunk");
+    if (!pane || !activeEl) return;
+    const paneRect = pane.getBoundingClientRect();
+    const rect = activeEl.getBoundingClientRect();
+    const margin = 16;
+    const visible =
+      rect.top >= paneRect.top + margin && rect.bottom <= paneRect.bottom - margin;
+    if (visible) return;
+    const delta =
+      rect.top - paneRect.top - pane.clientHeight / 2 + rect.height / 2;
+    pane.scrollTo({
+      top: Math.max(0, pane.scrollTop + delta),
+      behavior: "smooth",
+    });
   }
 
   async function loadPageView(page, { activeChunk = null } = {}) {
@@ -1457,7 +1469,6 @@
 
   els.audio.addEventListener("timeupdate", () => {
     updateProgressUI();
-    scrollActiveChunkIntoView();
     scheduleSave();
     const dur = els.audio.duration;
     const t = els.audio.currentTime;
