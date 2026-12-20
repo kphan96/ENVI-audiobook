@@ -41,7 +41,7 @@ for d in (UPLOADS, AUDIO, STATIC):
 
 store = ProgressStore(DB_PATH)
 
-APP_VERSION = "1.0.10"
+APP_VERSION = "1.0.11"
 PROCESS_BATCH_PAGES = 10
 MAX_UPLOAD_BYTES = 80 * 1024 * 1024  # 80 MB
 
@@ -836,6 +836,15 @@ def index() -> FileResponse:
 def static_app_js() -> FileResponse:
     return FileResponse(
         STATIC / "app.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"},
+    )
+
+
+@app.get("/static/highlight.js")
+def static_highlight_js() -> FileResponse:
+    return FileResponse(
+        STATIC / "highlight.js",
         media_type="application/javascript",
         headers={"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"},
     )

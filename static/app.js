@@ -601,72 +601,25 @@
     return Math.min(fromIndex + 6, state.chunkCount);
   }
 
-  function normalizeForMatch(s) {
-    return String(s || "")
-      .replace(/\s+/g, " ")
-      .replace(/["""''«»]/g, '"')
-      .replace(/[.?!…,;:]+$/g, "")
-      .trim();
-  }
-
-  function significantWords(s) {
-    return normalizeForMatch(s)
-      .toLowerCase()
-      .split(/\s+/)
-      .filter((w) => w.length > 2 && !/^\d+([./]\d+)*$/.test(w));
-  }
-
-  function overlapRatio(para, chunk) {
-    const pw = new Set(significantWords(para));
-    const cw = significantWords(chunk);
-    if (!cw.length || !pw.size) return 0;
-    let hits = 0;
-    for (const w of cw) {
-      if (pw.has(w)) hits += 1;
-    }
-    return hits / cw.length;
-  }
-
   function splitDisplayUnits(pageText) {
-    /** Paragraph-like units for highlight (keep EN|VI table cells separate). */
-    const units = [];
-    for (const block of String(pageText || "").split(/\n+/)) {
-      const line = block.trim();
-      if (!line) continue;
-      if (line.includes(" | ")) {
-        for (const part of line.split(/\s*\|\s*/)) {
-          const p = part.trim();
-          if (p) units.push(p);
-        }
-      } else {
-        units.push(line);
-      }
+    if (window.EnviHighlight?.splitDisplayUnits) {
+      return window.EnviHighlight.splitDisplayUnits(pageText);
     }
-    return units;
+    return String(pageText || "")
+      .split(/\n+/)
+      .map((line) => line.trim())
+      .filter(Boolean);
   }
 
-  function activeUnitIndexes(units, chunkText) {
-    const chunk = (chunkText || "").trim();
-    if (!chunk || !units.length) return [];
-
-    const scores = units.map((u, i) => ({ i, score: overlapRatio(u, chunk) }));
-    scores.sort((a, b) => b.score - a.score);
-    const best = scores[0];
-    if (!best || best.score < 0.28) return [];
-
-    // Full paragraph(s) that clearly contain this spoken section
-    const picked = new Set(
-      scores.filter((s) => s.score >= Math.max(0.45, best.score * 0.85)).map((s) => s.i)
-    );
-    if (!picked.size) picked.add(best.i);
-
-    // If the spoken chunk clearly continues into the next unit, include it
-    const ordered = [...picked].sort((a, b) => a - b);
-    const last = ordered[ordered.length - 1];
-    if (last + 1 < units.length && overlapRatio(units[last + 1], chunk) >= 0.4) {
-      picked.add(last + 1);
+  function activeUnitIndexes(units, chunks, activeChunkIndex) {
+    if (window.EnviHighlight?.unitsForActiveChunk) {
+      return window.EnviHighlight.unitsForActiveChunk(
+        units,
+        chunks,
+        activeChunkIndex
+      );
     }
-    return [...picked].sort((a, b) => a - b);
+    return [];
   }
 
   function renderPageText(pageText, chunks, activeChunkIndex) {
@@ -676,12 +629,13 @@
       return;
     }
 
-    const active = chunks?.find((c) => c.index === activeChunkIndex);
     const units = splitDisplayUnits(full);
 
     if (units.length) {
       const activeSet = new Set(
-        active ? activeUnitIndexes(units, active.text || "") : []
+        activeChunkIndex == null
+          ? []
+          : activeUnitIndexes(units, chunks || [], activeChunkIndex)
       );
       const html = units
         .map((unit, i) => {
@@ -1017,19 +971,33 @@
 
     state.chunkIndex = index;
     state.ignorePause = true;
-    // Start audio buffering immediately; refresh page text in parallel.
+    // Start audio buffering immediately; keep the highlight in lockstep.
     els.audio.src = url;
     els.audio.load();
     const canPlay = waitAudioCanPlay(els.audio);
 
+    const localChunk = (state.pageChunks || []).find((c) => c.index === index);
+    if (localChunk && state.pageText) {
+      renderPageText(state.pageText, state.pageChunks, index);
+    }
+
     const viewPromise = api(`/api/books/${state.book.id}/chunks/${index}`)
       .then((chunkMeta) => {
         const page = chunkMeta.page || state.page || 1;
+        if (page === state.page && localChunk && state.pageText) {
+          renderPageText(state.pageText, state.pageChunks, index);
+          return null;
+        }
         return loadPageView(page, { activeChunk: index });
       })
       .catch((err) => console.warn("Page view update failed", err));
 
     await canPlay;
+
+    // Crossing onto another page: wait until that page is on screen before speaking.
+    if (!localChunk) {
+      await viewPromise;
+    }
 
     if (offset > 0 && Number.isFinite(offset)) {
       try {
@@ -1162,7 +1130,10 @@
         // Background prepare already synthesized this clip — enable Play immediately.
         state.pageAudioReady = true;
         state.chunkIndex = firstIndex;
-        updatePageNavEnabled();
+        if (state.page === page && state.pageText) {
+          renderPageText(state.pageText, state.pageChunks, firstIndex);
+        }
+        updateProgressUI();
         if (!quiet) {
           setStatus(els.playerStatus, `Page ${page} ready — press Play`);
         }
@@ -1189,7 +1160,10 @@
       if (token != null && token !== state.pageNavToken) return false;
       state.pageAudioReady = true;
       state.chunkIndex = info.first_chunk;
-      updatePageNavEnabled();
+      if (state.page === page && state.pageText) {
+        renderPageText(state.pageText, state.pageChunks, info.first_chunk);
+      }
+      updateProgressUI();
       if (!quiet) {
         setStatus(els.playerStatus, `Page ${page} ready — press Play`);
       }
@@ -1237,7 +1211,9 @@
     updateProgressUI();
     scheduleSave();
 
-    const data = await loadPageView(page);
+    const data = await loadPageView(page, {
+      activeChunk: pageInfo(page)?.first_chunk ?? null,
+    });
     if (token !== state.pageLoadToken) return;
     updateProgressUI();
 
