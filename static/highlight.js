@@ -14,6 +14,17 @@
       .filter(Boolean);
   }
 
+  function splitLongUnit(line) {
+    // Bilingual extracts sometimes store a whole page as one line. Split those
+    // into sentences so the highlight can follow the spoken paragraph.
+    if (line.length < 240) return [line];
+    const parts = line
+      .split(/(?<=[.?!…])\s+/u)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    return parts.length ? parts : [line];
+  }
+
   function splitDisplayUnits(pageText) {
     const units = [];
     for (const block of String(pageText || "").split(/\n+/)) {
@@ -22,10 +33,10 @@
       if (line.includes(" | ")) {
         for (const part of line.split(/\s*\|\s*/)) {
           const p = part.trim();
-          if (p) units.push(p);
+          if (p) units.push(...splitLongUnit(p));
         }
       } else {
-        units.push(line);
+        units.push(...splitLongUnit(line));
       }
     }
     return units;
@@ -69,7 +80,10 @@
     const maxNeedle = Math.min(remaining, unitWords.length, 8);
     const minNeedle =
       remaining === 1 || unitWords.length === 1 ? 1 : Math.min(3, maxNeedle);
-    for (let needleLen = maxNeedle; needleLen >= minNeedle; needleLen -= 1) {
+    // Speech cleanup sometimes drops the first half of a number ("14.000" -> "000").
+    // A two-word match is enough when it finishes this display unit.
+    const floorNeedle = Math.min(minNeedle, 2);
+    for (let needleLen = maxNeedle; needleLen >= floorNeedle; needleLen -= 1) {
       const needle = chunkWords.slice(chunkPos, chunkPos + needleLen);
       const idx = indexOfSlice(unitWords, needle, 0);
       if (idx < 0) continue;
@@ -84,7 +98,8 @@
         p += 1;
       }
       const matched = p - chunkPos;
-      if (matched >= minNeedle) {
+      const finishesUnit = i === unitWords.length && matched >= 2;
+      if (matched >= minNeedle || finishesUnit) {
         return { nextPos: p, matched };
       }
     }
@@ -152,8 +167,21 @@
     return (chunk && (chunk.text || chunk.preview)) || "";
   }
 
+  function alignChunkText(unitTokens, text, unitCursor) {
+    const words = tokens(text);
+    const primary = alignChunk(unitTokens, words, unitCursor);
+    if (primary.started) return primary;
+    // Speech text can keep a short prefix the displayed page dropped,
+    // such as a stray "Â" or a date fragment like "200 TCN".
+    for (let drop = 1; drop <= 3 && words.length - drop >= 4; drop += 1) {
+      const retry = alignChunk(unitTokens, words.slice(drop), unitCursor);
+      if (retry.started) return retry;
+    }
+    return primary;
+  }
+
   function unitsForChunk(units, text) {
-    return alignChunk(units.map(tokens), tokens(text), 0).highlighted;
+    return alignChunkText(units.map(tokens), text, 0).highlighted;
   }
 
   function unitsForActiveChunk(units, chunks, activeChunkIndex) {
@@ -163,7 +191,7 @@
     let unitCursor = 0;
 
     for (const chunk of ordered) {
-      const aligned = alignChunk(unitTokens, tokens(chunkText(chunk)), unitCursor);
+      const aligned = alignChunkText(unitTokens, chunkText(chunk), unitCursor);
       if (chunk.index === activeChunkIndex) {
         if (aligned.highlighted.length) return aligned.highlighted;
         break;

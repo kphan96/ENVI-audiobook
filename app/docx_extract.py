@@ -13,7 +13,7 @@ from docx.text.paragraph import Paragraph
 
 from .bilingual import classify_bilingual_columns
 from .pdf_clean import clean_pdf_text
-from .pdf_extract import _paginate_plain_text
+from .pdf_extract import _TXT_PAGE_CHARS, _paginate_plain_text
 from .voices import detect_language_hint
 
 
@@ -85,10 +85,7 @@ def extract_text_from_docx(path: Path) -> tuple[list[dict], list[dict]]:
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f"Could not read Word document: {exc}") from exc
 
-    display_blocks: list[str] = []
-    en_blocks: list[str] = []
-    vi_blocks: list[str] = []
-    shared_before: list[str] = []
+    segments: list[dict[str, str]] = []
     bilingual_hits = 0
     table_count = 0
     saw_bilingual_table = False
@@ -98,121 +95,148 @@ def extract_text_from_docx(path: Path) -> tuple[list[dict], list[dict]]:
             text = _para_text(block)
             if not text:
                 continue
-            display_blocks.append(text)
             if not saw_bilingual_table:
-                shared_before.append(text)
+                # Intro paragraphs are spoken in whichever language the book uses.
+                segments.append({"display": text, "en": text, "vi": text})
+            elif detect_language_hint(text) == "vi":
+                segments.append({"display": text, "en": "", "vi": text})
             else:
-                # After bilingual tables start, assign loose paragraphs by language
-                if detect_language_hint(text) == "vi":
-                    vi_blocks.append(text)
-                else:
-                    en_blocks.append(text)
+                segments.append({"display": text, "en": text, "vi": ""})
             continue
 
         if isinstance(block, Table):
             table_count += 1
             cols = _table_columns(block)
             plain = _table_plain(block)
-            if plain:
-                display_blocks.append(plain)
-            if cols:
-                classified = classify_bilingual_columns(cols[0], cols[1])
-                if classified:
-                    bilingual_hits += 1
-                    saw_bilingual_table = True
-                    # Flush shared intro into both streams once
-                    if shared_before:
-                        intro = "\n\n".join(shared_before)
-                        en_blocks.append(intro)
-                        vi_blocks.append(intro)
-                        shared_before.clear()
-                    en_blocks.append(classified["en"])
-                    vi_blocks.append(classified["vi"])
-                    continue
+            classified = classify_bilingual_columns(cols[0], cols[1]) if cols else None
+            if classified:
+                bilingual_hits += 1
+                saw_bilingual_table = True
+                segments.extend(_bilingual_table_segments(block, cols, classified))
+                continue
             if plain:
                 if detect_language_hint(plain) == "vi":
-                    vi_blocks.append(plain)
+                    segments.append({"display": plain, "en": "", "vi": plain})
                 else:
-                    en_blocks.append(plain)
+                    segments.append({"display": plain, "en": plain, "vi": ""})
 
-    display_text = "\n\n".join(display_blocks).strip()
+    display_text = "\n\n".join(seg["display"] for seg in segments if seg["display"]).strip()
     if not display_text:
         raise ValueError("No extractable text found in this Word document")
 
     is_bilingual = bilingual_hits >= 1 and bilingual_hits >= max(1, table_count // 4)
-
-    if is_bilingual and (en_blocks or vi_blocks):
-        if shared_before:
-            intro = "\n\n".join(shared_before)
-            en_blocks.insert(0, intro)
-            vi_blocks.insert(0, intro)
-        en_text = "\n\n".join(en_blocks).strip()
-        vi_text = "\n\n".join(vi_blocks).strip()
-        return _pages_from_bilingual(display_text, en_text, vi_text)
-
-    cleaned = clean_pdf_text(display_text)
-    speech = clean_pdf_text(display_text, for_speech=True)
-    return _pages_from_plain(cleaned, speech)
+    return _pages_from_segments(segments, bilingual=is_bilingual)
 
 
-def _pages_from_plain(display: str, speech: str) -> tuple[list[dict], list[dict]]:
-    display_pages = _paginate_plain_text(display)
-    speech_pages = _paginate_plain_text(speech) if speech else display_pages
-    pages: list[dict] = []
-    meta: list[dict] = []
-    count = max(len(display_pages), len(speech_pages), 1)
-    for i in range(count):
-        page_no = i + 1
-        text = clean_pdf_text(display_pages[i] if i < len(display_pages) else "")
-        speech_text = clean_pdf_text(
-            speech_pages[i] if i < len(speech_pages) else text, for_speech=True
-        )
-        pages.append(
-            {
-                "page": page_no,
-                "text": text,
-                "speech_text": speech_text,
-                "image_count": 0,
-                "bilingual": False,
-            }
-        )
-        preview = " ".join(text.split())[:120]
-        meta.append(
-            {
-                "page": page_no,
-                "chars": len(text),
-                "preview": preview,
-                "image_count": 0,
-                "bilingual": False,
-            }
-        )
-    return pages, meta
+def _bilingual_table_segments(
+    table: Table,
+    cols: tuple[str, str],
+    classified: dict[str, str],
+) -> list[dict[str, str]]:
+    """Keep each table row's display text with the same row's speech columns."""
+    left_hint = detect_language_hint(cols[0])
+    right_hint = detect_language_hint(cols[1])
+    if left_hint == "en" and right_hint == "vi":
+        left_is_en = True
+    elif left_hint == "vi" and right_hint == "en":
+        left_is_en = False
+    else:
+        left_is_en = classified["vi"] != cols[0]
+    segments: list[dict[str, str]] = []
+    for row in table.rows:
+        cells = row.cells
+        if len(cells) < 2:
+            continue
+        left = _cell_text(cells[0])
+        right = _cell_text(cells[1])
+        if not left and not right:
+            continue
+        display = " | ".join(part for part in (left, right) if part)
+        if left_is_en:
+            en, vi = left, right
+        else:
+            en, vi = right, left
+        segments.append({"display": display, "en": en, "vi": vi})
+    if segments:
+        return segments
+    return [
+        {
+            "display": _table_plain(table),
+            "en": classified["en"],
+            "vi": classified["vi"],
+        }
+    ]
 
 
-def _pages_from_bilingual(
-    display: str, en_text: str, vi_text: str
+def _split_long_segment(segment: dict[str, str]) -> list[dict[str, str]]:
+    display = segment["display"]
+    if len(display) <= _TXT_PAGE_CHARS:
+        return [segment]
+    parts = _paginate_plain_text(display)
+    if len(parts) <= 1:
+        return [segment]
+    # Keep speech with the display slice it belongs to. When a column matches
+    # the display text, split it on the same boundaries; otherwise split by share.
+    return [
+        {
+            "display": part,
+            "en": _slice_speech(segment["en"], display, part, index, len(parts)),
+            "vi": _slice_speech(segment["vi"], display, part, index, len(parts)),
+        }
+        for index, part in enumerate(parts)
+    ]
+
+
+def _slice_speech(speech: str, display: str, part: str, index: int, count: int) -> str:
+    if not speech:
+        return ""
+    if speech == display:
+        return part
+    start = int(len(speech) * index / count)
+    end = int(len(speech) * (index + 1) / count)
+    return speech[start:end].strip()
+
+
+def _pages_from_segments(
+    segments: list[dict[str, str]], *, bilingual: bool
 ) -> tuple[list[dict], list[dict]]:
-    display_pages = _paginate_plain_text(display)
-    en_pages = _paginate_plain_text(en_text)
-    vi_pages = _paginate_plain_text(vi_text)
-    count = max(len(display_pages), len(en_pages), len(vi_pages), 1)
+    """Pack display and speech together so a page's audio comes from that page."""
+    packed: list[list[dict[str, str]]] = []
+    current: list[dict[str, str]] = []
+    size = 0
+    for segment in segments:
+        for piece in _split_long_segment(segment):
+            extra = len(piece["display"]) + (2 if current else 0)
+            if current and size + extra > _TXT_PAGE_CHARS:
+                packed.append(current)
+                current = []
+                size = 0
+                extra = len(piece["display"])
+            current.append(piece)
+            size += extra
+    if current:
+        packed.append(current)
+    if not packed:
+        packed = [[{"display": "", "en": "", "vi": ""}]]
+
     pages: list[dict] = []
     meta: list[dict] = []
-    for i in range(count):
-        page_no = i + 1
-        text = clean_pdf_text(display_pages[i] if i < len(display_pages) else "")
-        speech_en = clean_pdf_text(
-            en_pages[i] if i < len(en_pages) else "",
-            for_speech=True,
-            bilingual_column=True,
-        )
-        speech_vi = clean_pdf_text(
-            vi_pages[i] if i < len(vi_pages) else "",
-            for_speech=True,
-            bilingual_column=True,
-        )
-        pages.append(
-            {
+    for index, group in enumerate(packed):
+        page_no = index + 1
+        display = "\n\n".join(item["display"] for item in group if item["display"])
+        text = clean_pdf_text(display)
+        if bilingual:
+            speech_en = clean_pdf_text(
+                "\n\n".join(item["en"] for item in group if item["en"]),
+                for_speech=True,
+                bilingual_column=True,
+            )
+            speech_vi = clean_pdf_text(
+                "\n\n".join(item["vi"] for item in group if item["vi"]),
+                for_speech=True,
+                bilingual_column=True,
+            )
+            page = {
                 "page": page_no,
                 "text": text,
                 "speech_en": speech_en,
@@ -221,7 +245,16 @@ def _pages_from_bilingual(
                 "image_count": 0,
                 "bilingual": True,
             }
-        )
+        else:
+            speech_text = clean_pdf_text(display, for_speech=True)
+            page = {
+                "page": page_no,
+                "text": text,
+                "speech_text": speech_text,
+                "image_count": 0,
+                "bilingual": False,
+            }
+        pages.append(page)
         preview = " ".join(text.split())[:120]
         meta.append(
             {
@@ -229,7 +262,7 @@ def _pages_from_bilingual(
                 "chars": len(text),
                 "preview": preview,
                 "image_count": 0,
-                "bilingual": True,
+                "bilingual": bilingual,
             }
         )
     return pages, meta
