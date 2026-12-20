@@ -149,6 +149,22 @@ test("Vietnamese paragraphs stay aligned with the spoken chunk", () => {
   assert.deepEqual(highlight.unitsForActiveChunk(units, chunks, 1), [2]);
 });
 
+test("a spoken chunk still highlights when speech kept a dropped prefix", () => {
+  const page = [
+    "14.000 feet.",
+    "11.600 TCN — The polar axis shifted and the last ice age ended.",
+    "Tàn dư cuối cùng của nền văn minh kim tự tháp thuộc Đế chế cũ.",
+  ].join("\n\n");
+  const units = unitsOf(page);
+  const chunks = [
+    { index: 0, text: "000 feet. 11. 600 TCN — The polar axis shifted and the last ice age ended." },
+    { index: 1, text: "200 TCN Tàn dư cuối cùng của nền văn minh kim tự tháp thuộc Đế chế cũ." },
+  ];
+
+  assert.deepEqual(highlight.unitsForActiveChunk(units, chunks, 0), [0, 1]);
+  assert.deepEqual(highlight.unitsForActiveChunk(units, chunks, 1), [2]);
+});
+
 test("bilingual table cells highlight the spoken language column", () => {
   const page = "The cat sat on the mat. | Con mèo ngồi trên tấm thảm.\nThe dog ran home. | Con chó chạy về nhà.";
   const units = unitsOf(page);

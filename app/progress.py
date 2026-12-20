@@ -8,11 +8,14 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from .page_align import chunk_pages_aligned, retag_chunk_pages
+
 
 class ProgressStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._aligned_books: set[str] = set()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
@@ -199,6 +202,7 @@ class ProgressStore:
                 conn.commit()
             finally:
                 conn.close()
+        self._aligned_books.discard(book_id)
         return self.get_book(book_id)  # type: ignore[return-value]
 
     def mark_book_error(self, book_id: str, message: str) -> dict[str, Any] | None:
@@ -280,7 +284,62 @@ class ProgressStore:
             finally:
                 conn.close()
 
+    def ensure_chunk_page_alignment(self, book_id: str) -> None:
+        """Repair chunk page tags that drifted away from the displayed page text."""
+        with self._lock:
+            if book_id in self._aligned_books:
+                return
+            conn = self._connect()
+            try:
+                page_rows = conn.execute(
+                    """
+                    SELECT page, text FROM pages
+                    WHERE book_id = ?
+                    ORDER BY page
+                    """,
+                    (book_id,),
+                ).fetchall()
+                chunk_rows = conn.execute(
+                    """
+                    SELECT chunk_index, text, page FROM chunks
+                    WHERE book_id = ?
+                    ORDER BY chunk_index
+                    """,
+                    (book_id,),
+                ).fetchall()
+                pages = [{"page": int(row["page"]), "text": row["text"] or ""} for row in page_rows]
+                chunks = [
+                    {
+                        "index": int(row["chunk_index"]),
+                        "text": row["text"],
+                        "page": row["page"],
+                    }
+                    for row in chunk_rows
+                ]
+                if not pages or not chunks or chunk_pages_aligned(pages, chunks):
+                    self._aligned_books.add(book_id)
+                    return
+                retagged = retag_chunk_pages(pages, chunks)
+                updates = [
+                    (item.get("page"), book_id, item["index"])
+                    for item, original in zip(retagged, chunks)
+                    if item.get("page") != original.get("page")
+                ]
+                if updates:
+                    conn.executemany(
+                        """
+                        UPDATE chunks SET page = ?
+                        WHERE book_id = ? AND chunk_index = ?
+                        """,
+                        updates,
+                    )
+                    conn.commit()
+                self._aligned_books.add(book_id)
+            finally:
+                conn.close()
+
     def get_book(self, book_id: str) -> dict[str, Any] | None:
+        self.ensure_chunk_page_alignment(book_id)
         with self._lock:
             conn = self._connect()
             try:
@@ -319,6 +378,7 @@ class ProgressStore:
 
     def get_page_index(self, book_id: str) -> list[dict[str, Any]]:
         """Map each page to its first/last chunk indexes and preview."""
+        self.ensure_chunk_page_alignment(book_id)
         with self._lock:
             conn = self._connect()
             try:
@@ -377,6 +437,7 @@ class ProgressStore:
                 conn.close()
 
     def get_page_chunks(self, book_id: str, page: int) -> list[dict[str, Any]]:
+        self.ensure_chunk_page_alignment(book_id)
         with self._lock:
             conn = self._connect()
             try:
@@ -400,6 +461,7 @@ class ProgressStore:
                 conn.close()
 
     def get_page_text(self, book_id: str, page: int) -> str | None:
+        self.ensure_chunk_page_alignment(book_id)
         with self._lock:
             conn = self._connect()
             try:
@@ -417,6 +479,7 @@ class ProgressStore:
                 conn.close()
 
     def get_all_pages(self, book_id: str) -> list[dict[str, Any]]:
+        self.ensure_chunk_page_alignment(book_id)
         with self._lock:
             conn = self._connect()
             try:
@@ -473,6 +536,7 @@ class ProgressStore:
                 conn.close()
 
     def get_chunk(self, book_id: str, chunk_index: int) -> dict[str, Any] | None:
+        self.ensure_chunk_page_alignment(book_id)
         with self._lock:
             conn = self._connect()
             try:
@@ -549,6 +613,7 @@ class ProgressStore:
                 conn.execute("DELETE FROM progress WHERE book_id = ?", (book_id,))
                 conn.execute("DELETE FROM books WHERE id = ?", (book_id,))
                 conn.commit()
+                self._aligned_books.discard(book_id)
                 return True
             finally:
                 conn.close()
@@ -564,6 +629,7 @@ class ProgressStore:
                 conn.execute("DELETE FROM progress")
                 conn.execute("DELETE FROM books")
                 conn.commit()
+                self._aligned_books.clear()
                 return ids
             finally:
                 conn.close()
