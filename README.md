@@ -51,6 +51,7 @@ Or use:
 
 - Audio is generated per text chunk on demand and cached under `data/audio/`
 - After a clip is generated, the browser also saves it with the book in IndexedDB and plays from that local copy
+- Play waits until the next clips are saved, then keeps generating ahead so listening does not stop to prepare
 - Library / progress live in `data/library.db`
 - Uploaded files are stored in `data/uploads/`
 
