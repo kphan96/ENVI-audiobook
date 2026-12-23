@@ -1,8 +1,10 @@
-/** Browser IndexedDB backup for EN-VI Audiobook library. */
+/** Browser IndexedDB backup for EN-VI Audiobook library and generated audio. */
 (() => {
   const DB_NAME = "envi-audiobook";
-  const DB_VERSION = 1;
+  const DB_VERSION = 2;
   const STORE = "books";
+  const AUDIO_STORE = "audio";
+  const AUDIO_CACHE_VERSION = "v4";
 
   function openDb() {
     return new Promise((resolve, reject) => {
@@ -12,6 +14,10 @@
         if (!db.objectStoreNames.contains(STORE)) {
           const store = db.createObjectStore(STORE, { keyPath: "id" });
           store.createIndex("updatedAt", "updatedAt", { unique: false });
+        }
+        if (!db.objectStoreNames.contains(AUDIO_STORE)) {
+          const audio = db.createObjectStore(AUDIO_STORE, { keyPath: "id" });
+          audio.createIndex("bookId", "bookId", { unique: false });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -27,11 +33,11 @@
     });
   }
 
-  async function withStore(mode, fn) {
+  async function withNamedStore(storeName, mode, fn) {
     const db = await openDb();
     try {
-      const tx = db.transaction(STORE, mode);
-      const store = tx.objectStore(STORE);
+      const tx = db.transaction(storeName, mode);
+      const store = tx.objectStore(storeName);
       const result = await fn(store);
       await txDone(tx);
       return result;
@@ -40,11 +46,25 @@
     }
   }
 
+  async function withStore(mode, fn) {
+    return withNamedStore(STORE, mode, fn);
+  }
+
   function reqToPromise(req) {
     return new Promise((resolve, reject) => {
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error || new Error("IndexedDB request failed"));
     });
+  }
+
+  function speedKey(speed) {
+    const n = Number(speed);
+    if (!Number.isFinite(n)) return "1";
+    return String(n);
+  }
+
+  function chunkAudioId(bookId, voice, speed, chunkIndex) {
+    return `${bookId}::${AUDIO_CACHE_VERSION}::${voice}::${speedKey(speed)}::${chunkIndex}`;
   }
 
   async function saveLocalBook(record) {
@@ -87,12 +107,42 @@
     return withStore("readonly", (store) => reqToPromise(store.get(id)));
   }
 
+  async function deleteBookAudio(bookId) {
+    if (!bookId) return;
+    await withNamedStore(AUDIO_STORE, "readwrite", (store) => {
+      return new Promise((resolve, reject) => {
+        const idx = store.index("bookId");
+        const req = idx.openCursor(IDBKeyRange.only(bookId));
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) {
+            resolve();
+            return;
+          }
+          cursor.delete();
+          cursor.continue();
+        };
+        req.onerror = () => reject(req.error || new Error("IndexedDB audio delete failed"));
+      });
+    });
+  }
+
   async function deleteLocalBook(id) {
     await withStore("readwrite", (store) => reqToPromise(store.delete(id)));
+    try {
+      await deleteBookAudio(id);
+    } catch (_) {
+      /* audio store may be empty on older browsers mid-upgrade */
+    }
   }
 
   async function clearLocalBooks() {
     await withStore("readwrite", (store) => reqToPromise(store.clear()));
+    try {
+      await withNamedStore(AUDIO_STORE, "readwrite", (store) => reqToPromise(store.clear()));
+    } catch (_) {
+      /* ignore */
+    }
   }
 
   async function updateLocalProgress(id, progress) {
@@ -109,6 +159,60 @@
     return existing;
   }
 
+  async function saveChunkAudio(bookId, voice, speed, chunkIndex, blob) {
+    if (!bookId || chunkIndex == null || !blob || !blob.size) {
+      throw new Error("Chunk audio save requires a book, index, and audio blob");
+    }
+    const row = {
+      id: chunkAudioId(bookId, voice, speed, chunkIndex),
+      bookId,
+      voice,
+      speed: Number(speed) || 1,
+      chunkIndex,
+      cacheVersion: AUDIO_CACHE_VERSION,
+      blob,
+      bytes: blob.size,
+      savedAt: new Date().toISOString(),
+    };
+    await withNamedStore(AUDIO_STORE, "readwrite", (store) => reqToPromise(store.put(row)));
+    return row;
+  }
+
+  async function getChunkAudio(bookId, voice, speed, chunkIndex) {
+    if (!bookId || chunkIndex == null) return null;
+    const row = await withNamedStore(AUDIO_STORE, "readonly", (store) =>
+      reqToPromise(store.get(chunkAudioId(bookId, voice, speed, chunkIndex)))
+    );
+    if (!row?.blob || !row.blob.size) return null;
+    return row;
+  }
+
+  async function hasChunkAudio(bookId, voice, speed, chunkIndex) {
+    const row = await getChunkAudio(bookId, voice, speed, chunkIndex);
+    return !!row;
+  }
+
+  async function listSavedChunkIndexes(bookId, voice, speed) {
+    if (!bookId) return [];
+    const rows = await withNamedStore(AUDIO_STORE, "readonly", (store) => {
+      const idx = store.index("bookId");
+      return reqToPromise(idx.getAll(IDBKeyRange.only(bookId)));
+    });
+    const wantSpeed = speedKey(speed);
+    return (rows || [])
+      .filter(
+        (row) =>
+          row &&
+          row.cacheVersion === AUDIO_CACHE_VERSION &&
+          row.voice === voice &&
+          speedKey(row.speed) === wantSpeed &&
+          row.blob &&
+          row.blob.size
+      )
+      .map((row) => row.chunkIndex)
+      .sort((a, b) => a - b);
+  }
+
   window.EnviLocalStore = {
     saveLocalBook,
     listLocalBooks,
@@ -116,5 +220,11 @@
     deleteLocalBook,
     clearLocalBooks,
     updateLocalProgress,
+    saveChunkAudio,
+    getChunkAudio,
+    hasChunkAudio,
+    listSavedChunkIndexes,
+    deleteBookAudio,
+    chunkAudioId,
   };
 })();
