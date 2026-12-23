@@ -10,6 +10,7 @@ Web tool that turns a PDF, Word (`.docx`), or TXT ebook into spoken audio using 
 - Speed presets from 0.75× to 1.5×
 - Chunks end on punctuation (`, . ? ! …` and quotes) so pauses and intonation stay natural
 - SQLite library stores last chunk + time offset for **Continue last reading**
+- Generated audio is saved in the browser with the book, so later plays use the local clips
 
 ## Requirements
 
@@ -49,6 +50,7 @@ Or use:
 ## Notes
 
 - Audio is generated per text chunk on demand and cached under `data/audio/`
+- After a clip is generated, the browser also saves it with the book in IndexedDB and plays from that local copy
 - Library / progress live in `data/library.db`
 - Uploaded files are stored in `data/uploads/`
 
