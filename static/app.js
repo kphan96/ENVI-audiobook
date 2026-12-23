@@ -61,7 +61,13 @@
     audioSaveWarned: false,
     savedAudioCount: 0,
     localAudioFillToken: 0,
+    audioWorkerRunning: false,
+    playbackAudioWait: false,
+    chunkAudioJobs: new Map(),
   };
+
+  const PLAYBACK_LOOKAHEAD = 3;
+  const PLAY_PREBUFFER = 2;
 
   const SPEED_OPTIONS = ["0.75", "0.9", "1.0", "1.1", "1.25", "1.5"];
   const MAX_UPLOAD_BYTES = 80 * 1024 * 1024; // keep in sync with app/main.py
@@ -898,6 +904,7 @@
     const book = await api(`/api/books/${bookId}`);
     const pageData = await api(`/api/books/${bookId}/pages`);
     clearPreparedChunkKeys();
+    revokePrimedNext();
     state.book = book;
     state.chunkCount = book.chunk_count;
     state.chunkIndex = book.progress?.chunk_index || 0;
@@ -1108,34 +1115,94 @@
     }
   }
 
+  async function nextChunkToSave() {
+    if (!state.book) return null;
+    const anchor = Math.max(0, state.chunkIndex || 0);
+    const windowEnd = Math.min(state.chunkCount, anchor + 1 + PLAYBACK_LOOKAHEAD);
+    for (let i = anchor; i < windowEnd; i += 1) {
+      if (!(await chunkSavedLocally(i))) return i;
+    }
+    // Keep the listening window full before saving the rest of the book.
+    if (state.playing) {
+      for (let i = windowEnd; i < state.chunkCount; i += 1) {
+        if (!(await chunkSavedLocally(i))) return i;
+      }
+      return null;
+    }
+    for (let i = windowEnd; i < state.chunkCount; i += 1) {
+      if (!(await chunkSavedLocally(i))) return i;
+    }
+    for (let i = 0; i < anchor; i += 1) {
+      if (!(await chunkSavedLocally(i))) return i;
+    }
+    return null;
+  }
+
+  function startAudioWorker() {
+    if (!state.book || state.audioWorkerRunning) return;
+    state.audioWorkerRunning = true;
+    const bookId = state.book.id;
+    const voice = els.voice.value;
+    const speed = currentSpeed();
+    const token = state.localAudioFillToken;
+    (async () => {
+      try {
+        while (
+          state.book?.id === bookId &&
+          token === state.localAudioFillToken &&
+          els.voice.value === voice &&
+          currentSpeed() === speed
+        ) {
+          if (state.playbackAudioWait) {
+            await sleep(40);
+            continue;
+          }
+          const index = await nextChunkToSave();
+          if (index == null) break;
+          if (state.playbackAudioWait) continue;
+          try {
+            await resolveChunkAudioUrl(index);
+          } catch (err) {
+            console.warn(`Background audio save failed for chunk ${index}`, err);
+            await sleep(600);
+          }
+        }
+      } finally {
+        if (token === state.localAudioFillToken) {
+          state.audioWorkerRunning = false;
+        }
+      }
+    })();
+  }
+
   function startBackgroundPrepare(fromIndex) {
     if (!state.book) return;
-    const start = Math.max(0, fromIndex || 0);
-    const fillToken = ++state.localAudioFillToken;
-    prepareBookAudio({
-      start,
-      stopAfter: state.chunkCount,
-      statusEl: null, // quiet — do not block UI
-      label: "Preparing audio",
-      background: true,
-    })
-      .then(async (result) => {
-        if (fillToken !== state.localAudioFillToken || !state.book) return result;
-        // After the rest of the book, save any earlier clips the listener skipped.
-        if (start > 0) {
-          await prepareBookAudio({
-            start: 0,
-            stopAfter: start,
-            statusEl: null,
-            label: "Preparing audio",
-            background: true,
-          });
-        }
-        return result;
-      })
-      .catch((err) => {
-        console.warn("Background prepare failed", err);
-      });
+    if (fromIndex != null) {
+      state.chunkIndex = Math.max(state.chunkIndex || 0, 0);
+    }
+    startAudioWorker();
+  }
+
+  async function prebufferUpcoming(fromIndex, count, { token = null, quiet = false } = {}) {
+    const end = Math.min(state.chunkCount, Math.max(0, fromIndex) + count);
+    const total = Math.max(0, end - fromIndex);
+    let done = 0;
+    for (let i = fromIndex; i < end; i += 1) {
+      if (token != null && token !== state.pageNavToken) return false;
+      if (await chunkSavedLocally(i)) {
+        done += 1;
+        continue;
+      }
+      if (!quiet) {
+        setStatus(
+          els.playerStatus,
+          `Saving upcoming audio… ${done + 1}/${total}`
+        );
+      }
+      await resolveChunkAudioUrl(i);
+      done += 1;
+    }
+    return token == null || token === state.pageNavToken;
   }
 
   function revokePrimedNext() {
@@ -1167,6 +1234,20 @@
   }
 
   async function resolveChunkAudioUrl(index) {
+    const key = chunkAudioKey(index);
+    if (state.chunkAudioJobs.has(key)) {
+      return state.chunkAudioJobs.get(key);
+    }
+    const job = resolveChunkAudioUrlUncached(index).finally(() => {
+      if (state.chunkAudioJobs.get(key) === job) {
+        state.chunkAudioJobs.delete(key);
+      }
+    });
+    state.chunkAudioJobs.set(key, job);
+    return job;
+  }
+
+  async function resolveChunkAudioUrlUncached(index) {
     const preferredVoice = els.voice.value;
     const speed = currentSpeed();
     if (localStore && state.book?.id) {
@@ -1232,9 +1313,11 @@
         : null;
 
     let url;
+    state.playbackAudioWait = true;
     try {
       url = primed?.objectUrl || (await resolveChunkAudioUrl(index));
     } finally {
+      state.playbackAudioWait = false;
       clearTimeout(prepareTimer);
     }
 
@@ -1324,9 +1407,8 @@
       }
     });
 
-    prefetchAhead(index + 1, 4);
     primeNextChunk(index + 1);
-    startBackgroundPrepare(index + 1);
+    startAudioWorker();
     scheduleSave();
   }
 
@@ -1418,12 +1500,20 @@
       if (primedFirst) {
         /* blob already in memory */
       } else if (alreadySaved) {
-        // Saved in this browser (or already synthesized) — enable Play immediately.
-        state.pageAudioReady = true;
         state.chunkIndex = firstIndex;
         if (state.page === page && state.pageText) {
           renderPageText(state.pageText, state.pageChunks, firstIndex);
         }
+        updateProgressUI();
+        resolveChunkAudioUrl(firstIndex).catch((err) => {
+          console.warn("Page audio URL refresh failed", err);
+        });
+        const buffered = await prebufferUpcoming(firstIndex + 1, PLAY_PREBUFFER, {
+          token,
+          quiet,
+        });
+        if (!buffered) return false;
+        state.pageAudioReady = true;
         updateProgressUI();
         if (!quiet) {
           setStatus(
@@ -1433,21 +1523,19 @@
               : `Page ${page} ready — press Play`
           );
         }
-        resolveChunkAudioUrl(firstIndex).catch((err) => {
-          console.warn("Page audio URL refresh failed", err);
-        });
-        startBackgroundPrepare(firstIndex + 1);
-        primeNextChunk(firstIndex);
-        const nextPage = pageInfo(page + 1);
-        if (nextPage?.first_chunk != null) {
-          prefetch(nextPage.first_chunk);
-        }
+        startAudioWorker();
+        primeNextChunk(firstIndex + 1);
         if (token != null && token !== state.pageNavToken) return false;
         return true;
       } else {
         await resolveChunkAudioUrl(firstIndex);
       }
       if (token != null && token !== state.pageNavToken) return false;
+      const buffered = await prebufferUpcoming(firstIndex + 1, PLAY_PREBUFFER, {
+        token,
+        quiet,
+      });
+      if (!buffered) return false;
       state.pageAudioReady = true;
       state.chunkIndex = info.first_chunk;
       if (state.page === page && state.pageText) {
@@ -1457,13 +1545,8 @@
       if (!quiet) {
         setStatus(els.playerStatus, `Page ${page} ready — press Play`);
       }
-      // Keep generating and saving the rest of the book on this device.
-      startBackgroundPrepare(info.first_chunk + 1);
-      primeNextChunk(info.first_chunk);
-      const nextPage = pageInfo(page + 1);
-      if (nextPage?.first_chunk != null) {
-        prefetch(nextPage.first_chunk);
-      }
+      startAudioWorker();
+      primeNextChunk(info.first_chunk + 1);
       return true;
     } catch (err) {
       if (token != null && token !== state.pageNavToken) return false;
@@ -1594,6 +1677,9 @@
     if (!state.book) return;
     const offset = state.book.progress?.offset_seconds || 0;
     const index = state.book.progress?.chunk_index || 0;
+    state.chunkIndex = index;
+    await resolveChunkAudioUrl(index);
+    await prebufferUpcoming(index + 1, PLAY_PREBUFFER, { quiet: false });
     await ensureAudio(index, { play: true, offset });
   }
 
@@ -1784,6 +1870,7 @@
       clearPreparedChunkKeys();
       abortPrepare({ clearStatus: false });
       state.localAudioFillToken += 1;
+      state.audioWorkerRunning = false;
       await hydrateLocalAudioReady();
       state.pageAudioReady = false;
       updatePageNavEnabled();
