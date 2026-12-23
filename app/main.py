@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -41,7 +42,8 @@ for d in (UPLOADS, AUDIO, STATIC):
 
 store = ProgressStore(DB_PATH)
 
-APP_VERSION = "1.0.15"
+APP_VERSION = "1.0.16"
+LOOKAHEAD_CHUNKS = 8
 PROCESS_BATCH_PAGES = 10
 MAX_UPLOAD_BYTES = 80 * 1024 * 1024  # 80 MB
 
@@ -67,6 +69,13 @@ class PrepareRequest(BaseModel):
     start: int = Field(default=0, ge=0)
     limit: int = Field(default=8, ge=1, le=40)
     force: bool = False
+
+
+class PrefetchRequest(BaseModel):
+    voice: str | None = None
+    speed: float | None = Field(default=None, gt=0.4, lt=2.5)
+    start: int = Field(default=0, ge=0)
+    count: int = Field(default=LOOKAHEAD_CHUNKS, ge=1, le=16)
 
 
 class ImportChunk(BaseModel):
@@ -154,6 +163,156 @@ def _audio_path(book_id: str, chunk_index: int, voice: str, speed: float) -> Pat
         _book_audio_dir(book_id, voice, _normalize_speed(speed))
         / f"chunk_{chunk_index:05d}_v4.mp3"
     )
+
+
+def _audio_file_ready(path: Path) -> bool:
+    return path.exists() and path.stat().st_size > 0
+
+
+# One synthesis task per output file, shared by playback, download, and prefetch.
+_audio_jobs: dict[str, asyncio.Task] = {}
+_lookahead_targets: dict[str, tuple[int, int, str, float]] = {}
+_lookahead_runners: dict[str, asyncio.Task] = {}
+
+
+async def ensure_chunk_audio(
+    book_id: str,
+    chunk_index: int,
+    voice: str,
+    speed: float,
+    *,
+    foreground: bool = True,
+    force: bool = False,
+) -> tuple[Path, str]:
+    """Return a ready MP3, joining an in-flight synthesis when one exists."""
+    chunk = store.get_chunk(book_id, chunk_index)
+    if not chunk:
+        raise HTTPException(404, "Chunk not found")
+
+    speed = _normalize_speed(speed)
+    path = _audio_path(book_id, chunk_index, voice, speed)
+    langs = {lang for lang, _seg in split_text_by_language(chunk["text"])}
+    segment_lang = "mixed" if len(langs) > 1 else (next(iter(langs)) if langs else "en")
+
+    if _audio_file_ready(path) and not force:
+        return path, segment_lang
+
+    key = str(path)
+    job = _audio_jobs.get(key)
+    if job is None or job.done():
+        async def _run() -> tuple[Path, str]:
+            if _audio_file_ready(path) and not force:
+                return path, segment_lang
+            _path, lang_label = await synthesize_to_file(
+                chunk["text"],
+                path,
+                voice=voice,
+                speed=speed,
+                foreground=foreground,
+            )
+            return _path, lang_label
+
+        job = asyncio.create_task(_run())
+        _audio_jobs[key] = job
+
+        def _clear(done: asyncio.Task, job_key: str = key) -> None:
+            if _audio_jobs.get(job_key) is done:
+                _audio_jobs.pop(job_key, None)
+
+        job.add_done_callback(_clear)
+
+    return await asyncio.shield(job)
+
+
+def schedule_lookahead(
+    book_id: str,
+    start: int,
+    voice: str,
+    speed: float,
+    count: int = LOOKAHEAD_CHUNKS,
+) -> None:
+    """Generate upcoming chunks in the background while the current clip plays."""
+    book = store.get_book(book_id)
+    if not book:
+        return
+    total = int(book.get("chunk_count") or 0)
+    if total <= 0:
+        return
+    start = max(0, min(int(start), total))
+    end = min(total, start + max(1, int(count)))
+    speed = _normalize_speed(speed)
+    _lookahead_targets[book_id] = (start, end, voice, speed)
+    runner = _lookahead_runners.get(book_id)
+    if runner is None or runner.done():
+        _lookahead_runners[book_id] = asyncio.create_task(_run_lookahead(book_id))
+
+
+async def _run_lookahead(book_id: str) -> None:
+    in_flight: dict[int, asyncio.Task] = {}
+    try:
+        while True:
+            target = _lookahead_targets.get(book_id)
+            if not target:
+                return
+            start, end, voice, speed = target
+
+            finished = [index for index, task in in_flight.items() if task.done()]
+            for index in finished:
+                task = in_flight.pop(index)
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc:
+                    logger.warning("Lookahead failed for %s chunk %s: %s", book_id, index, exc)
+                    await asyncio.sleep(0.4)
+
+            # Keep two upcoming clips moving, matching TTS concurrency.
+            while len(in_flight) < 2:
+                next_index = None
+                for index in range(start, end):
+                    if index in in_flight:
+                        continue
+                    path = _audio_path(book_id, index, voice, speed)
+                    if _audio_file_ready(path):
+                        continue
+                    next_index = index
+                    break
+                if next_index is None:
+                    break
+                in_flight[next_index] = asyncio.create_task(
+                    ensure_chunk_audio(
+                        book_id,
+                        next_index,
+                        voice,
+                        speed,
+                        foreground=False,
+                    )
+                )
+
+            if not in_flight:
+                latest = _lookahead_targets.get(book_id)
+                if latest == target:
+                    return
+                continue
+
+            await asyncio.wait(
+                in_flight.values(),
+                timeout=0.25,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+    finally:
+        current = _lookahead_runners.get(book_id)
+        if current is asyncio.current_task():
+            _lookahead_runners.pop(book_id, None)
+        target = _lookahead_targets.get(book_id)
+        if target and book_id not in _lookahead_runners:
+            start, end, voice, speed = target
+            missing = any(
+                not _audio_file_ready(_audio_path(book_id, index, voice, speed))
+                for index in range(start, end)
+            )
+            if missing:
+                _lookahead_runners[book_id] = asyncio.create_task(_run_lookahead(book_id))
 
 
 @app.get("/api/health")
@@ -680,12 +839,19 @@ async def prepare_book_audio(book_id: str, body: PrepareRequest) -> dict:
             failed.append({"index": index, "error": "missing chunk"})
             continue
         path = _audio_path(book_id, index, preferred, speed)
-        if path.exists() and path.stat().st_size > 0 and not body.force:
+        if _audio_file_ready(path) and not body.force:
             cached += 1
             prepared += 1
             continue
         try:
-            await synthesize_to_file(chunk["text"], path, voice=preferred, speed=speed)
+            await ensure_chunk_audio(
+                book_id,
+                index,
+                preferred,
+                speed,
+                foreground=False,
+                force=body.force,
+            )
             prepared += 1
         except Exception as exc:  # noqa: BLE001
             failed.append({"index": index, "error": str(exc)})
@@ -721,34 +887,59 @@ async def generate_chunk_audio(book_id: str, chunk_index: int, body: GenerateReq
     # Cache by preferred voice; file may contain mixed EN/VI audio runs
     path = _audio_path(book_id, chunk_index, preferred, speed)
 
-    if path.exists() and path.stat().st_size > 0 and not body.force:
-        langs = {lang for lang, _seg in split_text_by_language(chunk["text"])}
-        segment_lang = "mixed" if len(langs) > 1 else (next(iter(langs)) if langs else "en")
-        return {
-            "book_id": book_id,
-            "chunk_index": chunk_index,
-            "url": f"/api/books/{book_id}/chunks/{chunk_index}/audio?voice={preferred}&speed={speed}",
-            "cached": True,
-            "voice": preferred,
-            "speed": speed,
-            "lang": segment_lang,
-        }
-
+    cached = _audio_file_ready(path) and not body.force
     try:
-        _path, segment_lang = await synthesize_to_file(
-            chunk["text"], path, voice=preferred, speed=speed
+        _path, segment_lang = await ensure_chunk_audio(
+            book_id,
+            chunk_index,
+            preferred,
+            speed,
+            foreground=True,
+            force=body.force,
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(502, f"TTS failed: {exc}") from exc
 
+    schedule_lookahead(book_id, chunk_index + 1, preferred, speed)
     return {
         "book_id": book_id,
         "chunk_index": chunk_index,
         "url": f"/api/books/{book_id}/chunks/{chunk_index}/audio?voice={preferred}&speed={speed}",
-        "cached": False,
+        "cached": cached,
         "voice": preferred,
         "speed": speed,
         "lang": segment_lang,
+    }
+
+
+@app.post("/api/books/{book_id}/prefetch")
+async def prefetch_book_audio(book_id: str, body: PrefetchRequest) -> dict:
+    """Start generating upcoming clips and return immediately."""
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+
+    preferred = _preferred_voice(book, body.voice) or DEFAULT_VOICE["en"]
+    raw_speed = body.speed if body.speed is not None else book["progress"].get("speed") or book["speed"]
+    speed = _normalize_speed(raw_speed)
+    total = int(book.get("chunk_count") or 0)
+    start = min(body.start, total)
+    end = min(start + body.count, total)
+    ready = []
+    for index in range(start, end):
+        if _audio_file_ready(_audio_path(book_id, index, preferred, speed)):
+            ready.append(index)
+    schedule_lookahead(book_id, start, preferred, speed, count=body.count)
+    return {
+        "book_id": book_id,
+        "voice": preferred,
+        "speed": speed,
+        "start": start,
+        "end": end,
+        "ready": ready,
+        "scheduled": True,
     }
 
 
@@ -772,12 +963,21 @@ async def get_chunk_audio(
     speed = _normalize_speed(raw_speed)
     path = _audio_path(book_id, chunk_index, preferred, speed)
 
-    if not path.exists() or path.stat().st_size == 0:
+    if not _audio_file_ready(path):
         try:
-            await synthesize_to_file(chunk["text"], path, voice=preferred, speed=speed)
+            await ensure_chunk_audio(
+                book_id,
+                chunk_index,
+                preferred,
+                speed,
+                foreground=True,
+            )
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(502, f"TTS failed: {exc}") from exc
 
+    schedule_lookahead(book_id, chunk_index + 1, preferred, speed)
     return FileResponse(
         path,
         media_type="audio/mpeg",

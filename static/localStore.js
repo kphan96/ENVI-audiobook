@@ -188,8 +188,12 @@
   }
 
   async function hasChunkAudio(bookId, voice, speed, chunkIndex) {
-    const row = await getChunkAudio(bookId, voice, speed, chunkIndex);
-    return !!row;
+    if (!bookId || chunkIndex == null) return false;
+    const id = chunkAudioId(bookId, voice, speed, chunkIndex);
+    const found = await withNamedStore(AUDIO_STORE, "readonly", (store) =>
+      reqToPromise(store.getKey(id))
+    );
+    return found != null;
   }
 
   async function listSavedChunkIndexes(bookId, voice, speed) {

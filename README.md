@@ -11,6 +11,7 @@ Web tool that turns a PDF, Word (`.docx`), or TXT ebook into spoken audio using 
 - Chunks end on punctuation (`, . ? ! …` and quotes) so pauses and intonation stay natural
 - SQLite library stores last chunk + time offset for **Continue last reading**
 - Generated audio is saved in the browser with the book, so later plays use the local clips
+- While a clip is playing, the next clips are generated and kept ready so playback can continue without a prepare pause
 
 ## Requirements
 
