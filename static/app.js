@@ -123,7 +123,7 @@
 
   async function ensureBookOnServer(bookId) {
     try {
-      return await api(`/api/books/${bookId}`);
+      return await api(`/api/books/${bookId}`, {}, { restore: false });
     } catch (err) {
       if (!localStore) throw err;
       const local = await localStore.getLocalBook(bookId);
@@ -217,13 +217,30 @@
     return state.localBook;
   }
 
+  function chunkOpeningOnPage(chunkText, pageText) {
+    const page = String(pageText || "").replace(/\s+/g, " ").trim().toLowerCase();
+    const chunk = String(chunkText || "").replace(/\s+/g, " ").trim().toLowerCase();
+    if (page.length < 12 || chunk.length < 12) return false;
+    const opening = chunk.slice(0, Math.min(48, chunk.length));
+    return page.includes(opening);
+  }
+
+  function localChunksForPage(local, page, pageText) {
+    const tagged = (local.chunks || [])
+      .filter((c) => Number(c.page || 1) === Number(page))
+      .sort((a, b) => a.index - b.index);
+    if (tagged.length || !String(pageText || "").trim()) return tagged;
+    return (local.chunks || [])
+      .filter((c) => chunkOpeningOnPage(c.text, pageText))
+      .sort((a, b) => a.index - b.index);
+  }
+
   function localPagePayload(page) {
     const local = state.localBook;
     if (!local) return null;
     const pageRow = (local.pages || []).find((p) => Number(p.page) === Number(page));
-    const chunks = (local.chunks || [])
-      .filter((c) => Number(c.page || 1) === Number(page))
-      .sort((a, b) => a.index - b.index);
+    const pageTextHint = pageRow?.text || "";
+    const chunks = localChunksForPage(local, page, pageTextHint);
     const pageText =
       pageRow?.text ||
       (chunks.length ? chunks.map((c) => c.text || "").join("\n\n") : "");
@@ -345,7 +362,11 @@
         console.warn("Local audio read failed", err);
       }
     }
-    const res = await fetch(serverChunkAudioUrl(index, useVoice, useSpeed));
+    let res = await fetch(serverChunkAudioUrl(index, useVoice, useSpeed));
+    if (res.status === 404 && state.book?.id) {
+      await restoreCurrentBook();
+      res = await fetch(serverChunkAudioUrl(index, useVoice, useSpeed));
+    }
     if (!res.ok) {
       throw new Error(`Audio download failed (${res.status})`);
     }
@@ -454,7 +475,32 @@
     els.speed.value = speedOptionValue(value);
   }
 
-  async function api(path, options = {}) {
+  function isBookMissingError(err) {
+    return /book not found/i.test(String(err?.message || err || ""));
+  }
+
+  let bookRestorePromise = null;
+
+  async function restoreCurrentBook() {
+    if (!state.book?.id) throw new Error("Book not found");
+    if (!bookRestorePromise) {
+      bookRestorePromise = (async () => {
+        const book = await ensureBookOnServer(state.book.id);
+        state.book = { ...(state.book || {}), ...book, id: state.book.id };
+        state.chunkCount = book.chunk_count || state.chunkCount;
+        await rememberLocalBook();
+        const pageData = await api(`/api/books/${state.book.id}/pages`, {}, { restore: false });
+        state.pages = pageData.pages || state.pages;
+        state.pageCount = pageData.page_count || state.pageCount;
+        return book;
+      })().finally(() => {
+        bookRestorePromise = null;
+      });
+    }
+    return bookRestorePromise;
+  }
+
+  async function api(path, options = {}, { restore = true } = {}) {
     const res = await fetch(path, options);
     let data = null;
     const ct = res.headers.get("content-type") || "";
@@ -465,7 +511,17 @@
     }
     if (!res.ok) {
       const detail = data?.detail || res.statusText;
-      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+      const message = typeof detail === "string" ? detail : JSON.stringify(detail);
+      const missingCurrentBook =
+        restore &&
+        state.book?.id &&
+        String(path).startsWith(`/api/books/${state.book.id}`) &&
+        /book not found/i.test(message);
+      if (missingCurrentBook) {
+        await restoreCurrentBook();
+        return api(path, options, { restore: false });
+      }
+      throw new Error(message);
     }
     return data;
   }
@@ -1605,6 +1661,7 @@
     revokePrimedNext();
     // Keep background TTS running so skipped-to pages are often already cached.
     abortPrepare({ foregroundOnly: true });
+    await rememberLocalBook();
 
     state.page = page;
     state.pageAudioReady = false;
@@ -1620,8 +1677,14 @@
     if (token !== state.pageLoadToken) return;
     updateProgressUI();
 
-    if (!data || data.empty || data.first_chunk == null) {
+    if (!data || data.empty) {
       setStatus(els.playerStatus, `Page ${page} has no text to read.`, true);
+      state.pageAudioReady = false;
+      updatePageNavEnabled();
+      return;
+    }
+    if (data.first_chunk == null) {
+      setStatus(els.playerStatus, `Page ${page} has text, but its audio is not linked yet.`, true);
       state.pageAudioReady = false;
       updatePageNavEnabled();
       return;
@@ -1694,8 +1757,12 @@
       }
     }
     const data = await loadPageView(page);
-    if (!data || data.empty || data.first_chunk == null) {
+    if (!data || data.empty) {
       setStatus(els.playerStatus, `Page ${page} has no text to read.`, true);
+      return;
+    }
+    if (data.first_chunk == null) {
+      setStatus(els.playerStatus, `Page ${page} has text, but its audio is not linked yet.`, true);
       return;
     }
     // Always start from the beginning of the currently displayed page.
