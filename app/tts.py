@@ -3,16 +3,33 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import tempfile
+import time
 from pathlib import Path
 
 import edge_tts
 
 from .voices import rate_for_speed, voices_for_segments
 
+logger = logging.getLogger("envi-audiobook")
+
 # Two Edge TTS calls can run together. A third concurrent call is more likely
 # to be throttled, and a single lock makes the next clip slower than playback.
 _TTS_CONCURRENCY = 2
+_TTS_ATTEMPTS = 5
+_TTS_ATTEMPT_TIMEOUT = 50
+_SERIAL_COOLDOWN_SEC = 25
+_CONNECTION_MARKERS = (
+    "1006",
+    "no audio was received",
+    "closed the connection",
+    "connection closed",
+    "cannot connect",
+    "timed out",
+    "timeout",
+)
+_serial_until = 0.0
 
 
 class _TtsGate:
@@ -29,9 +46,12 @@ class _TtsGate:
             if foreground:
                 self._foreground_waiting += 1
             try:
-                while self._used >= self._limit or (
-                    not foreground and self._foreground_waiting > 0
-                ):
+                while True:
+                    self._restore_limit_if_ready()
+                    if self._used < self._limit and (
+                        foreground or self._foreground_waiting == 0
+                    ):
+                        break
                     await self._cond.wait()
                 self._used += 1
             finally:
@@ -44,8 +64,35 @@ class _TtsGate:
             self._used = max(0, self._used - 1)
             self._cond.notify_all()
 
+    def set_limit(self, limit: int) -> None:
+        self._limit = max(1, int(limit))
+
+    def _restore_limit_if_ready(self) -> None:
+        if self._limit < _TTS_CONCURRENCY and time.monotonic() >= _serial_until:
+            self._limit = _TTS_CONCURRENCY
+            self._cond.notify_all()
+
 
 _tts_gate = _TtsGate(_TTS_CONCURRENCY)
+
+
+def is_tts_connection_drop(exc: BaseException | str) -> bool:
+    text = str(exc or "").lower()
+    return any(marker in text for marker in _CONNECTION_MARKERS)
+
+
+def public_tts_error(exc: BaseException | str) -> str:
+    """Short message for the player. Full Edge TTS detail stays in the server log."""
+    if is_tts_connection_drop(exc):
+        return "Speech service closed the connection. Press Play to try again."
+    return "Speech synthesis failed. Press Play to try again."
+
+
+def note_tts_connection_drop() -> None:
+    """After a dropped Edge connection, synthesize one clip at a time for a while."""
+    global _serial_until
+    _serial_until = time.monotonic() + _SERIAL_COOLDOWN_SEC
+    _tts_gate.set_limit(1)
 
 _PAUSE_AFTER = {
     ",": " ",
@@ -99,7 +146,7 @@ async def _synthesize_one(
 ) -> Path:
     tmp_path = out_path.with_suffix(out_path.suffix + ".partial")
     last_exc: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(_TTS_ATTEMPTS):
         try:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
@@ -108,15 +155,28 @@ async def _synthesize_one(
                 voice=voice,
                 rate=rate_for_speed(speed),
             )
-            await communicate.save(str(tmp_path))
+            await asyncio.wait_for(
+                communicate.save(str(tmp_path)),
+                timeout=_TTS_ATTEMPT_TIMEOUT,
+            )
             if tmp_path.exists() and tmp_path.stat().st_size > 0:
                 tmp_path.replace(out_path)
                 return out_path
             last_exc = RuntimeError("TTS wrote an empty file")
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
-        await asyncio.sleep(0.5 * (attempt + 1))
-    raise RuntimeError(f"TTS failed after retries: {last_exc}") from last_exc
+            if is_tts_connection_drop(exc):
+                note_tts_connection_drop()
+            logger.warning(
+                "Edge TTS attempt %s/%s failed: %s",
+                attempt + 1,
+                _TTS_ATTEMPTS,
+                exc,
+            )
+        if attempt + 1 < _TTS_ATTEMPTS:
+            await asyncio.sleep(min(6.0, 1.0 * (2 ** attempt)))
+    logger.warning("Edge TTS failed after retries: %s", last_exc)
+    raise RuntimeError(public_tts_error(last_exc or "TTS failed")) from last_exc
 
 
 async def synthesize_to_file(
