@@ -10,8 +10,42 @@ import edge_tts
 
 from .voices import rate_for_speed, voices_for_segments
 
-# Serialize Edge TTS calls — parallel requests often get throttled (502).
-_tts_lock = asyncio.Lock()
+# Two Edge TTS calls can run together. A third concurrent call is more likely
+# to be throttled, and a single lock makes the next clip slower than playback.
+_TTS_CONCURRENCY = 2
+
+
+class _TtsGate:
+    """Limit TTS concurrency and let playback jump ahead of prefetch."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._used = 0
+        self._foreground_waiting = 0
+        self._cond = asyncio.Condition()
+
+    async def acquire(self, foreground: bool) -> None:
+        async with self._cond:
+            if foreground:
+                self._foreground_waiting += 1
+            try:
+                while self._used >= self._limit or (
+                    not foreground and self._foreground_waiting > 0
+                ):
+                    await self._cond.wait()
+                self._used += 1
+            finally:
+                if foreground:
+                    self._foreground_waiting -= 1
+                    self._cond.notify_all()
+
+    async def release(self) -> None:
+        async with self._cond:
+            self._used = max(0, self._used - 1)
+            self._cond.notify_all()
+
+
+_tts_gate = _TtsGate(_TTS_CONCURRENCY)
 
 _PAUSE_AFTER = {
     ",": " ",
@@ -91,12 +125,14 @@ async def synthesize_to_file(
     *,
     voice: str,
     speed: float = 1.0,
+    foreground: bool = True,
 ) -> tuple[Path, str]:
     """
     Synthesize text to MP3. For mixed EN/VI text, splits by language and
     speaks each run with the matching voice, then concatenates audio.
 
     `voice` is the user's preferred voice; the other language uses its default.
+    `foreground` playback requests run before background prefetch.
     Returns (path, lang_label) where lang_label is 'en', 'vi', or 'mixed'.
     """
     speech = prepare_speech_text(text)
@@ -111,7 +147,8 @@ async def synthesize_to_file(
     langs = {lang for lang, _vid, _seg in segments}
     lang_label = "mixed" if len(langs) > 1 else next(iter(langs))
 
-    async with _tts_lock:
+    await _tts_gate.acquire(foreground)
+    try:
         if len(segments) == 1:
             _lang, seg_voice, seg_text = segments[0]
             await _synthesize_one(
@@ -137,6 +174,8 @@ async def synthesize_to_file(
             final_tmp = out_path.with_suffix(out_path.suffix + ".partial")
             _concat_mp3(parts, final_tmp)
             final_tmp.replace(out_path)
+    finally:
+        await _tts_gate.release()
 
     return out_path, lang_label
 
