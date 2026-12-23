@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger("envi-audiobook")
 
+from .page_align import tokenize
 from .pdf_extract import extract_document, extract_pdf_batch, pages_full_text
 from .progress import ProgressStore
 from .text_chunk import chunk_pages
@@ -42,7 +43,7 @@ for d in (UPLOADS, AUDIO, STATIC):
 
 store = ProgressStore(DB_PATH)
 
-APP_VERSION = "1.0.16"
+APP_VERSION = "1.0.17"
 LOOKAHEAD_CHUNKS = 8
 PROCESS_BATCH_PAGES = 10
 MAX_UPLOAD_BYTES = 80 * 1024 * 1024  # 80 MB
@@ -794,6 +795,10 @@ def get_page(book_id: str, page: int) -> dict:
                 "first_chunk": None,
                 "empty": True,
             }
+        else:
+            # Page text is visible, but no chunk is tagged to this page.
+            # Recover the spoken chunks from the words on the page.
+            chunks = _chunks_matching_page_text(book_id, str(page_text))
 
     if page_text is None:
         page_text = "\n\n".join(c["text"] for c in chunks)
@@ -809,6 +814,32 @@ def get_page(book_id: str, page: int) -> dict:
         "first_chunk": chunks[0]["index"] if chunks else None,
         "empty": not bool(str(page_text).strip()),
     }
+
+
+def _chunks_matching_page_text(book_id: str, page_text: str) -> list[dict]:
+    """Find spoken chunks whose opening words appear on this display page."""
+    page_tokens = tokenize(page_text or "")
+    if len(page_tokens) < 4:
+        return []
+    matched: list[dict] = []
+    for chunk in store.get_chunks(book_id):
+        tokens = tokenize(chunk.get("text") or "")
+        needle = tokens[:6] if len(tokens) >= 6 else tokens
+        if len(needle) < 4:
+            continue
+        if _token_sequence_in(page_tokens, needle):
+            matched.append(chunk)
+    return matched
+
+
+def _token_sequence_in(haystack: list[str], needle: list[str]) -> bool:
+    size = len(needle)
+    if size == 0 or size > len(haystack):
+        return False
+    for index in range(0, len(haystack) - size + 1):
+        if haystack[index : index + size] == needle:
+            return True
+    return False
 
 
 def _preferred_voice(book: dict, requested: str | None) -> str:
