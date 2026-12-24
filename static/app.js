@@ -52,6 +52,10 @@
     primedNext: null, // { index, url }
     primingNext: false,
     pageAudioReady: false,
+    pageSpeech: false,
+    pageSpeechPart: 0,
+    pageSpeechParts: 0,
+    pageSpeechUrls: new Map(),
     pageHoldTimer: null,
     pageHoldDelay: 420,
     pageNavToken: 0,
@@ -252,8 +256,11 @@
         chunks: [],
         first_chunk: null,
         empty: true,
+        page_speech: false,
+        speech_parts: [],
       };
     }
+    const pageSpeech = !chunks.length && Boolean(String(pageText || "").trim());
     return {
       book_id: local.id,
       page,
@@ -265,6 +272,8 @@
       })),
       first_chunk: chunks[0]?.index ?? null,
       empty: !String(pageText || "").trim(),
+      page_speech: pageSpeech,
+      speech_parts: pageSpeech ? [{ part: 0, text: pageText, preview: String(pageText).slice(0, 120) }] : [],
     };
   }
 
@@ -500,6 +509,21 @@
     return bookRestorePromise;
   }
 
+  function isTransientTtsError(err) {
+    const msg = String(err?.message || err || "");
+    return /TTS failed|1006|No audio was received|closed the connection|Speech service|Speech synthesis failed/i.test(
+      msg
+    );
+  }
+
+  function friendlyAudioError(err) {
+    const msg = String(err?.message || err || "");
+    if (isTransientTtsError(err) || /github\.com\/rany2\/edge-tts/i.test(msg)) {
+      return "Speech service did not return audio. Press Play to try again.";
+    }
+    return msg || "Could not prepare this page’s audio.";
+  }
+
   async function api(path, options = {}, { restore = true } = {}) {
     const res = await fetch(path, options);
     let data = null;
@@ -524,6 +548,21 @@
       throw new Error(message);
     }
     return data;
+  }
+
+  async function apiAudio(path, options = {}) {
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        return await api(path, options);
+      } catch (err) {
+        lastErr = err;
+        if (!isTransientTtsError(err) || attempt === 2) break;
+        setStatus(els.playerStatus, "Speech service busy — trying again…");
+        await sleep(1000 * (attempt + 1));
+      }
+    }
+    throw new Error(friendlyAudioError(lastErr));
   }
 
   function fillVoices(lang, { preferDefault = false } = {}) {
@@ -791,12 +830,13 @@
     if (els.pageNextBtn) {
       els.pageNextBtn.disabled = !canNav || state.page >= state.pageCount;
     }
-    // Play after current page's first clip is ready; while playing it becomes Stop.
+    // Play stays available when the page has text, so a failed prepare can be retried.
     if (els.playPageBtn) {
       if (state.playing) {
         els.playPageBtn.disabled = false;
       } else {
-        els.playPageBtn.disabled = !bookOn || !state.pageAudioReady;
+        const canRetry = Boolean((state.pageText || "").trim());
+        els.playPageBtn.disabled = !bookOn || (!state.pageAudioReady && !canRetry);
       }
     }
     if (els.continueBtn) {
@@ -813,7 +853,13 @@
     const info = pageInfo(page);
     const first = info?.first_chunk;
     const last = info?.last_chunk;
-    if (first != null && last != null && last >= first) {
+    if (state.pageSpeech && state.pageSpeechParts > 0) {
+      const frac =
+        state.pageSpeechPart +
+        (els.audio.duration ? els.audio.currentTime / els.audio.duration : 0);
+      const pct = (frac / state.pageSpeechParts) * 100;
+      els.barFill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+    } else if (first != null && last != null && last >= first) {
       const local = state.chunkIndex - first + 1;
       const total = last - first + 1;
       const frac =
@@ -995,6 +1041,11 @@
     state.page = page;
     state.pageChunks = data.chunks || [];
     state.pageText = data.text || "";
+    state.pageSpeech = Boolean(data.page_speech) && data.first_chunk == null;
+    state.pageSpeechParts = state.pageSpeech
+      ? Math.max(1, (data.speech_parts || []).length)
+      : 0;
+    if (!state.pageSpeech) state.pageSpeechPart = 0;
     if (data.empty) {
       els.nowReading.textContent = "(This page has no extractable text.)";
     } else {
@@ -1085,7 +1136,11 @@
       updatePageNavEnabled();
       const ready = await readyCurrentPageAudio();
       if (!ready) {
-        throw new Error("Could not prepare page audio.");
+        setStatus(
+          els.playerStatus,
+          "Speech service did not return audio. Press Play to try again.",
+          true
+        );
       }
       setStatus(els.uploadStatus, `Ready — “${book.title}”`);
     } catch (err) {
@@ -1372,7 +1427,7 @@
       }
     }
 
-    const generated = await api(`/api/books/${state.book.id}/chunks/${index}/audio`, {
+    const generated = await apiAudio(`/api/books/${state.book.id}/chunks/${index}/audio`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ voice: preferredVoice, speed }),
@@ -1581,13 +1636,171 @@
     }
   }
 
+  function pageSpeechKey(page, part) {
+    return `${state.book?.id || ""}:${page}:${part}:${els.voice.value}:${currentSpeed()}`;
+  }
+
+  function clearPageSpeechUrls() {
+    for (const url of state.pageSpeechUrls.values()) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    state.pageSpeechUrls.clear();
+  }
+
+  async function resolvePageSpeechUrl(page, part) {
+    const key = pageSpeechKey(page, part);
+    const cached = state.pageSpeechUrls.get(key);
+    if (cached) return cached;
+    const preferredVoice = els.voice.value;
+    const speed = currentSpeed();
+    const generated = await apiAudio(`/api/books/${state.book.id}/pages/${page}/audio`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ voice: preferredVoice, speed, part }),
+    });
+    if (generated?.parts) state.pageSpeechParts = generated.parts;
+    const voice = generated?.voice || preferredVoice;
+    const url =
+      generated?.url ||
+      `/api/books/${state.book.id}/pages/${page}/audio?part=${part}&voice=${encodeURIComponent(voice)}&speed=${speed}`;
+    const res = await fetch(url);
+    if (!res.ok) {
+      const detail = await res.text();
+      throw new Error(friendlyAudioError(detail || res.statusText));
+    }
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    state.pageSpeechUrls.set(key, objectUrl);
+    return objectUrl;
+  }
+
+  async function preparePageSpeech(page, { token = null, quiet = false } = {}) {
+    state.pageAudioReady = false;
+    state.pageSpeech = true;
+    updatePageNavEnabled();
+    if (!quiet) {
+      setStatus(els.playerStatus, `Preparing page ${page}…`);
+    }
+    try {
+      await resolvePageSpeechUrl(page, 0);
+      if (token != null && token !== state.pageNavToken) return false;
+      state.pageSpeechPart = 0;
+      state.pageAudioReady = true;
+      updateProgressUI();
+      if (!quiet) {
+        setStatus(els.playerStatus, `Page ${page} ready — press Play`);
+      }
+      if (state.pageSpeechParts > 1) {
+        resolvePageSpeechUrl(page, 1).catch(() => {});
+      }
+      return true;
+    } catch (err) {
+      if (token != null && token !== state.pageNavToken) return false;
+      state.pageAudioReady = false;
+      updatePageNavEnabled();
+      setStatus(els.playerStatus, friendlyAudioError(err), true);
+      return false;
+    }
+  }
+
+  async function playPageSpeechPart(page, part, { play = true } = {}) {
+    const url = await resolvePageSpeechUrl(page, part);
+    state.pageSpeech = true;
+    state.pageSpeechPart = part;
+    state.ignorePause = true;
+    state.activeAudioUrl = url;
+    els.audio.src = url;
+    els.audio.load();
+    await waitAudioCanPlay(els.audio);
+    if (state.pageText) {
+      renderPageText(state.pageText, state.pageChunks, null);
+    }
+    updateProgressUI();
+    if (play) {
+      try {
+        await els.audio.play();
+        setPlayStopUi(true);
+      } catch (err) {
+        setPlayStopUi(false);
+        throw new Error(
+          `Playback blocked or failed: ${err?.message || err}. Press Play again.`
+        );
+      } finally {
+        setTimeout(() => {
+          state.ignorePause = false;
+        }, 250);
+      }
+      setStatus(els.playerStatus, `Playing page ${state.page} of ${state.pageCount}`);
+    } else {
+      state.ignorePause = false;
+      setPlayStopUi(false);
+    }
+    if (part + 1 < state.pageSpeechParts) {
+      resolvePageSpeechUrl(page, part + 1).catch(() => {});
+    }
+    scheduleSave();
+  }
+
+  async function playNextPageSpeech() {
+    if (!state.book || state.advancing) return;
+    state.advancing = true;
+    state.ignorePause = true;
+    try {
+      const nextPart = state.pageSpeechPart + 1;
+      if (nextPart < state.pageSpeechParts) {
+        await playPageSpeechPart(state.page, nextPart, { play: true });
+        return;
+      }
+      if (state.page >= state.pageCount) {
+        setStatus(els.playerStatus, "Finished the book.");
+        setPlayStopUi(false);
+        return;
+      }
+      const nextPage = state.page + 1;
+      setPlayStopUi(false);
+      await seekPageOnly(nextPage);
+      await playCurrentPage();
+    } finally {
+      state.advancing = false;
+      state.ignorePause = false;
+    }
+  }
+
   async function preparePageAudio(page, { token = null, quiet = false } = {}) {
-    const info = pageInfo(page);
-    if (!info || info.first_chunk == null) {
+    let data = null;
+    if (state.page === page && (state.pageText || state.pageChunks.length)) {
+      data = {
+        first_chunk: pageInfo(page)?.first_chunk ?? state.pageChunks[0]?.index ?? null,
+        page_speech: state.pageSpeech,
+        text: state.pageText,
+        empty: !(state.pageText || "").trim(),
+      };
+    } else {
+      data = await loadPageView(page);
+    }
+    if (!data || data.empty) {
       state.pageAudioReady = false;
       updatePageNavEnabled();
       return false;
     }
+    const firstIndex =
+      data.first_chunk ??
+      pageInfo(page)?.first_chunk ??
+      state.pageChunks[0]?.index ??
+      null;
+    if (firstIndex == null) {
+      if ((data.text || state.pageText || "").trim()) {
+        return preparePageSpeech(page, { token, quiet });
+      }
+      state.pageAudioReady = false;
+      updatePageNavEnabled();
+      return false;
+    }
+    state.pageSpeech = false;
     state.pageAudioReady = false;
     updatePageNavEnabled();
     // Only the first clip must be ready before Play — rest fills in the background.
@@ -1595,7 +1808,6 @@
       setStatus(els.playerStatus, `Preparing page ${page}…`);
     }
     try {
-      const firstIndex = info.first_chunk;
       state.chunkIndex = firstIndex;
       // Start the next clips immediately. Play only waits for this page's first clip.
       requestServerPrefetch(firstIndex, PLAYBACK_LOOKAHEAD);
@@ -1640,7 +1852,7 @@
       updatePageNavEnabled();
       setStatus(
         els.playerStatus,
-        err?.message || `Could not prepare page ${page} audio.`,
+        friendlyAudioError(err) || `Could not prepare page ${page} audio.`,
         true
       );
       return false;
@@ -1649,7 +1861,7 @@
 
   async function seekPageOnly(page) {
     if (!state.book) return;
-    if (state.playing) {
+    if (state.playing && !state.advancing) {
       setStatus(els.playerStatus, "Stop playback before changing page.", true);
       updatePageNavEnabled();
       return;
@@ -1665,9 +1877,12 @@
 
     state.page = page;
     state.pageAudioReady = false;
-    state.chunkIndex =
-      pageInfo(page)?.first_chunk != null ? pageInfo(page).first_chunk : state.chunkIndex;
-    requestServerPrefetch(state.chunkIndex, PLAYBACK_LOOKAHEAD);
+    state.pageSpeech = false;
+    state.pageSpeechPart = 0;
+    if (pageInfo(page)?.first_chunk != null) {
+      state.chunkIndex = pageInfo(page).first_chunk;
+      requestServerPrefetch(state.chunkIndex, PLAYBACK_LOOKAHEAD);
+    }
     updateProgressUI();
     scheduleSave();
 
@@ -1683,21 +1898,21 @@
       updatePageNavEnabled();
       return;
     }
-    if (data.first_chunk == null) {
+    if (data.first_chunk == null && !(data.page_speech || (data.text || "").trim())) {
       setStatus(els.playerStatus, `Page ${page} has text, but its audio is not linked yet.`, true);
       state.pageAudioReady = false;
       updatePageNavEnabled();
       return;
     }
 
-    state.chunkIndex = data.first_chunk;
+    if (data.first_chunk != null) state.chunkIndex = data.first_chunk;
     state.pageAudioReady = false;
     updateProgressUI();
     setStatus(els.playerStatus, `Page ${page}…`);
     // Don't block flipping — prepare this page's first clip in the background.
     preparePageAudio(page, { token: navToken }).catch((err) => {
       if (navToken !== state.pageNavToken) return;
-      setStatus(els.playerStatus, err.message, true);
+      setStatus(els.playerStatus, friendlyAudioError(err), true);
     });
   }
 
@@ -1752,7 +1967,12 @@
     if (!state.pageAudioReady) {
       const ready = await readyCurrentPageAudio();
       if (!ready) {
-        setStatus(els.playerStatus, "Could not prepare this page’s audio.", true);
+        setStatus(
+          els.playerStatus,
+          "Speech service did not return audio. Press Play to try again.",
+          true
+        );
+        updatePageNavEnabled();
         return;
       }
     }
@@ -1762,10 +1982,15 @@
       return;
     }
     if (data.first_chunk == null) {
-      setStatus(els.playerStatus, `Page ${page} has text, but its audio is not linked yet.`, true);
+      if (!(data.page_speech || (data.text || "").trim())) {
+        setStatus(els.playerStatus, `Page ${page} has text, but its audio is not linked yet.`, true);
+        return;
+      }
+      await playPageSpeechPart(page, 0, { play: true });
       return;
     }
     // Always start from the beginning of the currently displayed page.
+    state.pageSpeech = false;
     state.chunkIndex = data.first_chunk;
     updatePageNavEnabled();
     await ensureAudio(data.first_chunk, { play: true, offset: 0 });
@@ -1952,9 +2177,10 @@
   });
 
   els.audio.addEventListener("ended", () => {
-    playNextChunk().catch((e) => {
+    const next = state.pageSpeech ? playNextPageSpeech() : playNextChunk();
+    next.catch((e) => {
       setPlayStopUi(false);
-      setStatus(els.playerStatus, e.message, true);
+      setStatus(els.playerStatus, friendlyAudioError(e), true);
     });
   });
 
@@ -1965,6 +2191,7 @@
       await saveProgress();
       revokePrimedNext();
       revokeSavedAudioUrls();
+      clearPageSpeechUrls();
       clearPreparedChunkKeys();
       abortPrepare({ clearStatus: false });
       state.localAudioFillToken += 1;

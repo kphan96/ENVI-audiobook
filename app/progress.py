@@ -417,10 +417,13 @@ class ProgressStore:
                         (book_id, page),
                     ).fetchone()
                     display_preview = ""
+                    display_text = ""
                     if page_row and page_row["text"]:
-                        display_preview = " ".join(page_row["text"].split())[:140]
+                        display_text = page_row["text"]
+                        display_preview = " ".join(display_text.split())[:140]
                     elif preview_row:
                         display_preview = preview_row["text"][:140]
+                    has_display = bool(display_text.strip())
                     result.append(
                         {
                             "page": page,
@@ -428,8 +431,8 @@ class ProgressStore:
                             "last_chunk": info["last_chunk"] if info else None,
                             "chunk_count": info["chunk_count"] if info else 0,
                             "preview": display_preview,
-                            "has_text": bool(info),
-                            "skip_audio": not bool(info),
+                            "has_text": bool(info) or has_display,
+                            "skip_audio": not bool(info) and not has_display,
                         }
                     )
                 return result

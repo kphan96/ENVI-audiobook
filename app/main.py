@@ -19,10 +19,11 @@ from pydantic import BaseModel, Field
 logger = logging.getLogger("envi-audiobook")
 
 from .page_align import tokenize
+from .pdf_clean import speech_text_from_page
 from .pdf_extract import extract_document, extract_pdf_batch, pages_full_text
 from .progress import ProgressStore
-from .text_chunk import chunk_pages
-from .tts import synthesize_to_file
+from .text_chunk import chunk_pages, split_into_chunks
+from .tts import public_tts_error, synthesize_to_file
 from .voices import (
     DEFAULT_VOICE,
     SPEED_PRESETS,
@@ -43,7 +44,7 @@ for d in (UPLOADS, AUDIO, STATIC):
 
 store = ProgressStore(DB_PATH)
 
-APP_VERSION = "1.0.17"
+APP_VERSION = "1.0.18"
 LOOKAHEAD_CHUNKS = 8
 PROCESS_BATCH_PAGES = 10
 MAX_UPLOAD_BYTES = 80 * 1024 * 1024  # 80 MB
@@ -77,6 +78,13 @@ class PrefetchRequest(BaseModel):
     speed: float | None = Field(default=None, gt=0.4, lt=2.5)
     start: int = Field(default=0, ge=0)
     count: int = Field(default=LOOKAHEAD_CHUNKS, ge=1, le=16)
+
+
+class PageSpeechRequest(BaseModel):
+    voice: str | None = None
+    speed: float | None = Field(default=None, gt=0.4, lt=2.5)
+    part: int = Field(default=0, ge=0)
+    force: bool = False
 
 
 class ImportChunk(BaseModel):
@@ -166,6 +174,28 @@ def _audio_path(book_id: str, chunk_index: int, voice: str, speed: float) -> Pat
     )
 
 
+def _page_audio_path(
+    book_id: str, page: int, part: int, voice: str, speed: float
+) -> Path:
+    """Page-level clips for pages that have text but no stored chunk indexes."""
+    return (
+        _book_audio_dir(book_id, voice, _normalize_speed(speed))
+        / f"page_{page:05d}_part_{part:02d}_v1.mp3"
+    )
+
+
+def _speech_parts_for_page(page_text: str) -> list[str]:
+    speech = speech_text_from_page(page_text or "").strip()
+    if not speech:
+        return []
+    return [chunk.text for chunk in split_into_chunks(speech) if chunk.text.strip()]
+
+
+def _tts_http_error(exc: Exception) -> HTTPException:
+    logger.warning("TTS request failed: %s", exc)
+    return HTTPException(502, public_tts_error(exc))
+
+
 def _audio_file_ready(path: Path) -> bool:
     return path.exists() and path.stat().st_size > 0
 
@@ -204,13 +234,16 @@ async def ensure_chunk_audio(
         async def _run() -> tuple[Path, str]:
             if _audio_file_ready(path) and not force:
                 return path, segment_lang
-            _path, lang_label = await synthesize_to_file(
-                chunk["text"],
-                path,
-                voice=voice,
-                speed=speed,
-                foreground=foreground,
-            )
+            try:
+                _path, lang_label = await synthesize_to_file(
+                    chunk["text"],
+                    path,
+                    voice=voice,
+                    speed=speed,
+                    foreground=foreground,
+                )
+            except Exception as exc:
+                raise _tts_http_error(exc) from exc
             return _path, lang_label
 
         job = asyncio.create_task(_run())
@@ -803,6 +836,7 @@ def get_page(book_id: str, page: int) -> dict:
     if page_text is None:
         page_text = "\n\n".join(c["text"] for c in chunks)
 
+    speech_parts = [] if chunks else _speech_parts_for_page(str(page_text or ""))
     return {
         "book_id": book_id,
         "page": page,
@@ -813,6 +847,11 @@ def get_page(book_id: str, page: int) -> dict:
         ],
         "first_chunk": chunks[0]["index"] if chunks else None,
         "empty": not bool(str(page_text).strip()),
+        "page_speech": bool(speech_parts),
+        "speech_parts": [
+            {"part": index, "text": text, "preview": text[:120]}
+            for index, text in enumerate(speech_parts)
+        ],
     }
 
 
@@ -931,7 +970,7 @@ async def generate_chunk_audio(book_id: str, chunk_index: int, body: GenerateReq
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(502, f"TTS failed: {exc}") from exc
+        raise _tts_http_error(exc) from exc
 
     schedule_lookahead(book_id, chunk_index + 1, preferred, speed)
     return {
@@ -1006,13 +1045,196 @@ async def get_chunk_audio(
         except HTTPException:
             raise
         except Exception as exc:
-            raise HTTPException(502, f"TTS failed: {exc}") from exc
+            raise _tts_http_error(exc) from exc
 
     schedule_lookahead(book_id, chunk_index + 1, preferred, speed)
     return FileResponse(
         path,
         media_type="audio/mpeg",
         filename=f"{book_id}_{chunk_index}.mp3",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+def _page_speech_parts_or_404(book_id: str, page: int) -> list[str]:
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+    if page < 1:
+        raise HTTPException(400, "page must be >= 1")
+    if store.get_page_chunks(book_id, page):
+        raise HTTPException(409, "This page already has linked audio chunks")
+    page_text = store.get_page_text(book_id, page) or ""
+    parts = _speech_parts_for_page(page_text)
+    if not parts:
+        raise HTTPException(404, "Page has no speech text")
+    return parts
+
+
+async def ensure_page_audio(
+    book_id: str,
+    page: int,
+    part: int,
+    voice: str,
+    speed: float,
+    *,
+    foreground: bool = True,
+    force: bool = False,
+) -> Path:
+    parts = _page_speech_parts_or_404(book_id, page)
+    if part < 0 or part >= len(parts):
+        raise HTTPException(404, "Speech part not found")
+    speed = _normalize_speed(speed)
+    path = _page_audio_path(book_id, page, part, voice, speed)
+    if _audio_file_ready(path) and not force:
+        return path
+
+    key = str(path)
+    job = _audio_jobs.get(key)
+    if job is None or job.done():
+        async def _run() -> Path:
+            if _audio_file_ready(path) and not force:
+                return path
+            try:
+                await synthesize_to_file(
+                    parts[part],
+                    path,
+                    voice=voice,
+                    speed=speed,
+                    foreground=foreground,
+                )
+            except Exception as exc:
+                raise _tts_http_error(exc) from exc
+            return path
+
+        job = asyncio.create_task(_run())
+        _audio_jobs[key] = job
+
+        def _clear(done: asyncio.Task, job_key: str = key) -> None:
+            if _audio_jobs.get(job_key) is done:
+                _audio_jobs.pop(job_key, None)
+
+        job.add_done_callback(_clear)
+
+    return await asyncio.shield(job)
+
+
+def schedule_page_speech_lookahead(
+    book_id: str,
+    page: int,
+    start_part: int,
+    voice: str,
+    speed: float,
+) -> None:
+    parts = _speech_parts_for_page(store.get_page_text(book_id, page) or "")
+    for part in range(start_part, len(parts)):
+        path = _page_audio_path(book_id, page, part, voice, speed)
+        if _audio_file_ready(path):
+            continue
+        task = asyncio.create_task(
+            ensure_page_audio(
+                book_id,
+                page,
+                part,
+                voice,
+                speed,
+                foreground=False,
+            )
+        )
+
+        def _log_page_speech_failure(done: asyncio.Task, speech_part: int = part) -> None:
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc:
+                logger.warning(
+                    "Page speech lookahead failed for %s page %s part %s: %s",
+                    book_id,
+                    page,
+                    speech_part,
+                    exc,
+                )
+
+        task.add_done_callback(_log_page_speech_failure)
+
+
+@app.post("/api/books/{book_id}/pages/{page}/audio")
+async def generate_page_audio(book_id: str, page: int, body: PageSpeechRequest) -> dict:
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+    parts = _page_speech_parts_or_404(book_id, page)
+    preferred = _preferred_voice(book, body.voice) or DEFAULT_VOICE["en"]
+    raw_speed = body.speed if body.speed is not None else book["progress"].get("speed") or book["speed"]
+    speed = _normalize_speed(raw_speed)
+    if body.part >= len(parts):
+        raise HTTPException(404, "Speech part not found")
+    path = _page_audio_path(book_id, page, body.part, preferred, speed)
+    cached = _audio_file_ready(path) and not body.force
+    try:
+        await ensure_page_audio(
+            book_id,
+            page,
+            body.part,
+            preferred,
+            speed,
+            foreground=True,
+            force=body.force,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _tts_http_error(exc) from exc
+    schedule_page_speech_lookahead(book_id, page, body.part + 1, preferred, speed)
+    return {
+        "book_id": book_id,
+        "page": page,
+        "part": body.part,
+        "parts": len(parts),
+        "url": (
+            f"/api/books/{book_id}/pages/{page}/audio"
+            f"?part={body.part}&voice={preferred}&speed={speed}"
+        ),
+        "cached": cached,
+        "voice": preferred,
+        "speed": speed,
+    }
+
+
+@app.get("/api/books/{book_id}/pages/{page}/audio")
+async def get_page_audio(
+    book_id: str,
+    page: int,
+    part: int = 0,
+    voice: str | None = None,
+    speed: float | None = None,
+) -> FileResponse:
+    book = store.get_book(book_id)
+    if not book:
+        raise HTTPException(404, "Book not found")
+    preferred = _preferred_voice(book, voice) or DEFAULT_VOICE["en"]
+    raw_speed = speed if speed is not None else book["progress"].get("speed") or book["speed"]
+    speed_value = _normalize_speed(raw_speed)
+    path = _page_audio_path(book_id, page, part, preferred, speed_value)
+    if not _audio_file_ready(path):
+        try:
+            path = await ensure_page_audio(
+                book_id,
+                page,
+                part,
+                preferred,
+                speed_value,
+                foreground=True,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _tts_http_error(exc) from exc
+    schedule_page_speech_lookahead(book_id, page, part + 1, preferred, speed_value)
+    return FileResponse(
+        path,
+        media_type="audio/mpeg",
+        filename=f"{book_id}_page_{page}_{part}.mp3",
         headers={"Cache-Control": "public, max-age=86400"},
     )
 
