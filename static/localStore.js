@@ -4,7 +4,7 @@
   const DB_VERSION = 2;
   const STORE = "books";
   const AUDIO_STORE = "audio";
-  const AUDIO_CACHE_VERSION = "v4";
+  const AUDIO_CACHE_VERSION = "v5";
 
   function openDb() {
     return new Promise((resolve, reject) => {

@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .speech_numbers import repair_split_thousands, separator_inside_number
+
 # Sentence-ending and clause punctuation we want the TTS to honor
 SENTENCE_END = set(".?!…")
 CLAUSE_BREAK = set(",;:")
@@ -28,6 +30,27 @@ class Chunk:
     index: int
     text: str
     page: int | None = None
+
+
+_WORD_OR_DIGIT = re.compile(r"[A-Za-zÀ-ỹĐđ0-9]")
+
+
+def _space_after_marks(text: str, marks: str, *, words_only: bool = False) -> str:
+    """Insert a pause space after punctuation, but never inside 10,400 or 3.14."""
+    out: list[str] = []
+    for i, ch in enumerate(text):
+        out.append(ch)
+        if ch not in marks or i + 1 >= len(text):
+            continue
+        nxt = text[i + 1]
+        if nxt.isspace():
+            continue
+        if words_only and not _WORD_OR_DIGIT.match(nxt):
+            continue
+        if separator_inside_number(text, i):
+            continue
+        out.append(" ")
+    return "".join(out)
 
 
 def normalize_text(raw: str) -> str:
@@ -57,8 +80,9 @@ def normalize_text(raw: str) -> str:
         cleaned.append(line)
         prev_blank = False
     text = "\n".join(cleaned).strip()
+    text = repair_split_thousands(text)
     # Ensure space after comma / sentence punctuation when missing (within a line)
-    text = re.sub(r"([,;:])(?=\S)", r"\1 ", text)
+    text = _space_after_marks(text, ",;:")
     text = re.sub(r"([.?!…])(?=[A-Za-zÀ-ỹĐđ])", r"\1 ", text)
     return text
 
@@ -80,8 +104,9 @@ def ensure_readable_punctuation(text: str) -> str:
         line = line.strip()
         # Remove spaces before clause/sentence punctuation
         line = re.sub(r"\s+([,;:.?!…])", r"\1", line)
-        # Ensure a space after punctuation when the next char is a word
-        line = re.sub(r"([,;:.?!…])(?=[A-Za-zÀ-ỹĐđ0-9])", r"\1 ", line)
+        line = repair_split_thousands(line)
+        # Ensure a space after punctuation when the next char is a word or digit
+        line = _space_after_marks(line, ",;:.?!…", words_only=True)
         # Space before an opening quote when glued to a word: said"Hello" -> said "Hello"
         line = re.sub(r"(\w)([\"“])", r"\1 \2", line)
         # Keep closing quote attached to the mark/word before it

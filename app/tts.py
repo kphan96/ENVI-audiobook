@@ -10,6 +10,11 @@ from pathlib import Path
 
 import edge_tts
 
+from .speech_numbers import (
+    format_numbers_for_speech,
+    repair_split_thousands,
+    separator_inside_number,
+)
 from .voices import rate_for_speed, voices_for_segments
 
 logger = logging.getLogger("envi-audiobook")
@@ -110,7 +115,7 @@ def prepare_speech_text(text: str) -> str:
     Keep punctuation intact and add light spacing so Edge TTS
     inserts natural pauses at , . ? ! and around quotes.
     """
-    out = text.strip()
+    out = repair_split_thousands(text.strip())
     for mark in (",", ".", "?", "!", "…", ";", ":"):
         out = out.replace(f" {mark}", mark)
     for mark, gap in _PAUSE_AFTER.items():
@@ -123,6 +128,7 @@ def prepare_speech_text(text: str) -> str:
                 ch == mark
                 and i + 1 < len(out)
                 and out[i + 1] not in " \n\"”’')]" + "".join(_PAUSE_AFTER)
+                and not separator_inside_number(out, i)
             ):
                 parts.append(gap)
             i += 1
@@ -210,9 +216,9 @@ async def synthesize_to_file(
     await _tts_gate.acquire(foreground)
     try:
         if len(segments) == 1:
-            _lang, seg_voice, seg_text = segments[0]
+            lang, seg_voice, seg_text = segments[0]
             await _synthesize_one(
-                prepare_speech_text(seg_text),
+                format_numbers_for_speech(prepare_speech_text(seg_text), lang),
                 out_path,
                 voice=seg_voice,
                 speed=speed,
@@ -222,10 +228,10 @@ async def synthesize_to_file(
         with tempfile.TemporaryDirectory(prefix="tts_mix_") as tmp:
             tmp_dir = Path(tmp)
             parts: list[Path] = []
-            for i, (_lang, seg_voice, seg_text) in enumerate(segments):
+            for i, (lang, seg_voice, seg_text) in enumerate(segments):
                 part = tmp_dir / f"part_{i:02d}.mp3"
                 await _synthesize_one(
-                    prepare_speech_text(seg_text),
+                    format_numbers_for_speech(prepare_speech_text(seg_text), lang),
                     part,
                     voice=seg_voice,
                     speed=speed,
