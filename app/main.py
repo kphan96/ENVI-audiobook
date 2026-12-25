@@ -44,7 +44,7 @@ for d in (UPLOADS, AUDIO, STATIC):
 
 store = ProgressStore(DB_PATH)
 
-APP_VERSION = "1.0.18"
+APP_VERSION = "1.0.19"
 LOOKAHEAD_CHUNKS = 8
 PROCESS_BATCH_PAGES = 10
 MAX_UPLOAD_BYTES = 80 * 1024 * 1024  # 80 MB
@@ -167,10 +167,10 @@ def _book_audio_dir(book_id: str, voice: str, speed: float) -> Path:
 
 
 def _audio_path(book_id: str, chunk_index: int, voice: str, speed: float) -> Path:
-    # v4 = cross-page sentence carry (no false period at page wraps)
+    # v5 = grouped thousands stay one spoken number
     return (
         _book_audio_dir(book_id, voice, _normalize_speed(speed))
-        / f"chunk_{chunk_index:05d}_v4.mp3"
+        / f"chunk_{chunk_index:05d}_v5.mp3"
     )
 
 
@@ -180,7 +180,7 @@ def _page_audio_path(
     """Page-level clips for pages that have text but no stored chunk indexes."""
     return (
         _book_audio_dir(book_id, voice, _normalize_speed(speed))
-        / f"page_{page:05d}_part_{part:02d}_v1.mp3"
+        / f"page_{page:05d}_part_{part:02d}_v2.mp3"
     )
 
 
