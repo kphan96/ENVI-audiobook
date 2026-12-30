@@ -49,6 +49,45 @@ class TtsGateTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(hold_task, prefetch_task, playback_task)
         self.assertEqual(order, ["holder", "playback", "prefetch"])
 
+    async def test_promoted_prefetch_runs_before_later_playback_work(self):
+        from app.tts import TtsPriority
+
+        gate = _TtsGate(1)
+        order: list[str] = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+        priority = TtsPriority(False)
+
+        async def holder():
+            await gate.acquire(False)
+            started.set()
+            await release.wait()
+            order.append("holder")
+            await gate.release()
+
+        async def needed_clip():
+            await started.wait()
+            await gate.acquire(priority)
+            order.append("needed")
+            await gate.release()
+
+        async def later_clip():
+            await started.wait()
+            await asyncio.sleep(0)
+            await gate.acquire(True)
+            order.append("later")
+            await gate.release()
+
+        hold_task = asyncio.create_task(holder())
+        await started.wait()
+        needed_task = asyncio.create_task(needed_clip())
+        later_task = asyncio.create_task(later_clip())
+        await asyncio.sleep(0.02)
+        await priority.promote()
+        release.set()
+        await asyncio.gather(hold_task, needed_task, later_task)
+        self.assertEqual(order, ["holder", "needed", "later"])
+
 
 class AudioPrefetchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -139,6 +178,75 @@ class AudioPrefetchTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(path.exists(), f"missing chunk {index}")
         self.assertEqual(sorted(self.calls), [0, 1, 2, 3])
         self.assertGreaterEqual(self.max_active, 2)
+
+    async def test_playback_promotes_a_clip_prefetch_already_started(self):
+        from app import tts
+
+        gate = tts._tts_gate
+        previous_limit = gate._limit
+        previous_max = gate._max_limit
+        gate._max_limit = 1
+        gate.set_limit(1)
+        hold = asyncio.Event()
+        started: list[int] = []
+        release_chunk = {0: asyncio.Event(), 1: asyncio.Event(), 2: asyncio.Event()}
+
+        async def fake_synth(text, out_path, *, voice, speed=1.0, foreground=True):
+            index = int(Path(out_path).name.split("_")[1])
+            await gate.acquire(foreground)
+            try:
+                started.append(index)
+                if index == 0:
+                    hold.set()
+                await release_chunk[index].wait()
+                Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(out_path).write_bytes(b"ID3fake-mp3")
+                return Path(out_path), "vi"
+            finally:
+                await gate.release()
+
+        self.synth_patch.stop()
+        synth_patch = patch.object(main, "synthesize_to_file", fake_synth)
+        synth_patch.start()
+        self.synth_patch = synth_patch
+        try:
+            holder = asyncio.create_task(
+                main.ensure_chunk_audio(
+                    self.book_id, 0, "vi-VN-HoaiMyNeural", 1.0, foreground=True
+                )
+            )
+            await asyncio.wait_for(hold.wait(), timeout=1)
+            prefetch = asyncio.create_task(
+                main.ensure_chunk_audio(
+                    self.book_id, 1, "vi-VN-HoaiMyNeural", 1.0, foreground=False
+                )
+            )
+            await asyncio.sleep(0.02)
+            later = asyncio.create_task(
+                main.ensure_chunk_audio(
+                    self.book_id, 2, "vi-VN-HoaiMyNeural", 1.0, foreground=True
+                )
+            )
+            await asyncio.sleep(0.02)
+            playback = asyncio.create_task(
+                main.ensure_chunk_audio(
+                    self.book_id, 1, "vi-VN-HoaiMyNeural", 1.0, foreground=True
+                )
+            )
+            await asyncio.sleep(0.02)
+            release_chunk[0].set()
+            await asyncio.wait_for(holder, timeout=1)
+            for _ in range(50):
+                if 1 in started:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(started[:2], [0, 1])
+            release_chunk[1].set()
+            release_chunk[2].set()
+            await asyncio.gather(prefetch, later, playback)
+        finally:
+            gate._max_limit = previous_max
+            gate.set_limit(previous_limit)
 
 
 if __name__ == "__main__":

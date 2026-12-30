@@ -23,7 +23,7 @@ from .pdf_clean import speech_text_from_page
 from .pdf_extract import extract_document, extract_pdf_batch, pages_full_text
 from .progress import ProgressStore
 from .text_chunk import chunk_pages, split_into_chunks
-from .tts import public_tts_error, synthesize_to_file
+from .tts import TtsPriority, public_tts_error, synthesize_to_file
 from .voices import (
     DEFAULT_VOICE,
     SPEED_PRESETS,
@@ -44,7 +44,7 @@ for d in (UPLOADS, AUDIO, STATIC):
 
 store = ProgressStore(DB_PATH)
 
-APP_VERSION = "1.0.19"
+APP_VERSION = "1.0.20"
 LOOKAHEAD_CHUNKS = 8
 PROCESS_BATCH_PAGES = 10
 MAX_UPLOAD_BYTES = 80 * 1024 * 1024  # 80 MB
@@ -202,6 +202,24 @@ def _audio_file_ready(path: Path) -> bool:
 
 # One synthesis task per output file, shared by playback, download, and prefetch.
 _audio_jobs: dict[str, asyncio.Task] = {}
+_audio_job_priority: dict[str, TtsPriority] = {}
+
+
+async def _job_priority(key: str, foreground: bool) -> TtsPriority:
+    priority = _audio_job_priority.get(key)
+    if priority is None:
+        priority = TtsPriority(foreground)
+        _audio_job_priority[key] = priority
+    elif foreground:
+        await priority.promote()
+    return priority
+
+
+def _forget_audio_job(job_key: str) -> None:
+    _audio_jobs.pop(job_key, None)
+    _audio_job_priority.pop(job_key, None)
+
+
 _lookahead_targets: dict[str, tuple[int, int, str, float]] = {}
 _lookahead_runners: dict[str, asyncio.Task] = {}
 
@@ -231,6 +249,9 @@ async def ensure_chunk_audio(
     key = str(path)
     job = _audio_jobs.get(key)
     if job is None or job.done():
+        _audio_job_priority.pop(key, None)
+        priority = await _job_priority(key, foreground)
+
         async def _run() -> tuple[Path, str]:
             if _audio_file_ready(path) and not force:
                 return path, segment_lang
@@ -240,7 +261,7 @@ async def ensure_chunk_audio(
                     path,
                     voice=voice,
                     speed=speed,
-                    foreground=foreground,
+                    foreground=priority,
                 )
             except Exception as exc:
                 raise _tts_http_error(exc) from exc
@@ -251,9 +272,11 @@ async def ensure_chunk_audio(
 
         def _clear(done: asyncio.Task, job_key: str = key) -> None:
             if _audio_jobs.get(job_key) is done:
-                _audio_jobs.pop(job_key, None)
+                _forget_audio_job(job_key)
 
         job.add_done_callback(_clear)
+    elif foreground:
+        await _job_priority(key, True)
 
     return await asyncio.shield(job)
 
@@ -1092,6 +1115,9 @@ async def ensure_page_audio(
     key = str(path)
     job = _audio_jobs.get(key)
     if job is None or job.done():
+        _audio_job_priority.pop(key, None)
+        priority = await _job_priority(key, foreground)
+
         async def _run() -> Path:
             if _audio_file_ready(path) and not force:
                 return path
@@ -1101,7 +1127,7 @@ async def ensure_page_audio(
                     path,
                     voice=voice,
                     speed=speed,
-                    foreground=foreground,
+                    foreground=priority,
                 )
             except Exception as exc:
                 raise _tts_http_error(exc) from exc
@@ -1112,9 +1138,11 @@ async def ensure_page_audio(
 
         def _clear(done: asyncio.Task, job_key: str = key) -> None:
             if _audio_jobs.get(job_key) is done:
-                _audio_jobs.pop(job_key, None)
+                _forget_audio_job(job_key)
 
         job.add_done_callback(_clear)
+    elif foreground:
+        await _job_priority(key, True)
 
     return await asyncio.shield(job)
 
