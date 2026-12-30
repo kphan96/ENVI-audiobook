@@ -37,31 +37,79 @@ _CONNECTION_MARKERS = (
 _serial_until = 0.0
 
 
+class TtsPriority:
+    """Shared priority for one synthesis job.
+
+    Prefetch may start a clip in the background. If playback later waits on
+    that same clip, the job is promoted so it is not stuck behind newer work.
+    """
+
+    def __init__(self, foreground: bool = False) -> None:
+        self.foreground = bool(foreground)
+        self.queued = False
+        self._gate: _TtsGate | None = None
+
+    async def promote(self) -> None:
+        if self.foreground:
+            return
+        self.foreground = True
+        gate = self._gate or _tts_gate
+        if self.queued:
+            await gate.notify()
+
+
+def _priority_is_foreground(foreground: bool | TtsPriority) -> bool:
+    if isinstance(foreground, TtsPriority):
+        return foreground.foreground
+    return bool(foreground)
+
+
 class _TtsGate:
     """Limit TTS concurrency and let playback jump ahead of prefetch."""
 
     def __init__(self, limit: int) -> None:
-        self._limit = limit
+        self._max_limit = max(1, int(limit))
+        self._limit = self._max_limit
         self._used = 0
         self._foreground_waiting = 0
         self._cond = asyncio.Condition()
 
-    async def acquire(self, foreground: bool) -> None:
+    async def notify(self) -> None:
         async with self._cond:
-            if foreground:
+            self._cond.notify_all()
+
+    async def acquire(self, foreground: bool | TtsPriority) -> None:
+        priority = foreground if isinstance(foreground, TtsPriority) else None
+        counted = False
+        async with self._cond:
+            if priority is not None:
+                priority.queued = True
+                priority._gate = self
+            if _priority_is_foreground(foreground):
                 self._foreground_waiting += 1
+                counted = True
             try:
                 while True:
                     self._restore_limit_if_ready()
+                    if (
+                        priority is not None
+                        and priority.foreground
+                        and not counted
+                    ):
+                        self._foreground_waiting += 1
+                        counted = True
+                    now_foreground = _priority_is_foreground(foreground)
                     if self._used < self._limit and (
-                        foreground or self._foreground_waiting == 0
+                        now_foreground or self._foreground_waiting == 0
                     ):
                         break
                     await self._cond.wait()
                 self._used += 1
             finally:
-                if foreground:
-                    self._foreground_waiting -= 1
+                if priority is not None:
+                    priority.queued = False
+                if counted:
+                    self._foreground_waiting = max(0, self._foreground_waiting - 1)
                     self._cond.notify_all()
 
     async def release(self) -> None:
@@ -70,11 +118,11 @@ class _TtsGate:
             self._cond.notify_all()
 
     def set_limit(self, limit: int) -> None:
-        self._limit = max(1, int(limit))
+        self._limit = max(1, min(self._max_limit, int(limit)))
 
     def _restore_limit_if_ready(self) -> None:
-        if self._limit < _TTS_CONCURRENCY and time.monotonic() >= _serial_until:
-            self._limit = _TTS_CONCURRENCY
+        if self._limit < self._max_limit and time.monotonic() >= _serial_until:
+            self._limit = self._max_limit
             self._cond.notify_all()
 
 
@@ -191,7 +239,7 @@ async def synthesize_to_file(
     *,
     voice: str,
     speed: float = 1.0,
-    foreground: bool = True,
+    foreground: bool | TtsPriority = True,
 ) -> tuple[Path, str]:
     """
     Synthesize text to MP3. For mixed EN/VI text, splits by language and
